@@ -1,0 +1,1351 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowUp,
+  Bot,
+  Check,
+  CheckCircle2,
+  Code2,
+  Copy,
+  Download,
+  ExternalLink,
+  FolderKanban,
+  GitCompare,
+  History,
+  Layers,
+  Loader2,
+  Monitor,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Settings,
+  Share2,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import { DiffViewer } from "./DiffViewer";
+import {
+  STARTER_TEMPLATES,
+  type AgentRole,
+  type AgentTrace,
+  type PRD,
+  type Project,
+  type ProjectDetail,
+  type ProjectVersion,
+  type QAReport,
+  type SSEEvent,
+} from "@/lib/types";
+
+type RightTab = "preview" | "code" | "plan";
+
+interface LiveAgentStep {
+  role: AgentRole;
+  name: string;
+  status: "pending" | "running" | "done" | "error";
+  label: string;
+  durationMs?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  costMicroUsd?: number;
+}
+
+const INITIAL_AGENTS: LiveAgentStep[] = [
+  { role: "pm", name: "Emma · 产品经理", status: "pending", label: "等待需求输入" },
+  { role: "architect", name: "Bob · 架构师", status: "pending", label: "等待 PRD" },
+  { role: "engineer", name: "Alex · 全栈工程师", status: "pending", label: "等待技术方案" },
+  { role: "qa", name: "Iris · QA 门禁官", status: "pending", label: "等待代码校验" },
+];
+
+const QUICK_REFINEMENTS = [
+  "新增一条示例数据并优化配色对比度与视觉层次",
+  "增加一键导出 CSV/JSON 数据功能，并添加清空重置按钮",
+  "进一步优化手机端小屏排版和交互按钮手感",
+];
+
+function formatCost(microUsd: number): string {
+  const usd = microUsd / 1_000_000;
+  if (microUsd > 0 && usd < 0.0001) return "<$0.0001";
+  return `$${usd.toFixed(4)}`;
+}
+
+export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[] }) {
+  const [projects, setProjects] = useState<Project[]>(initialProjects);
+  const [detail, setDetail] = useState<ProjectDetail | null>(null);
+  const [selectedVersionNum, setSelectedVersionNum] = useState<number>(0);
+
+  // 提示词与模型配置
+  const [launchpadPrompt, setLaunchpadPrompt] = useState("");
+  const [followUpPrompt, setFollowUpPrompt] = useState("");
+  const [model, setModel] = useState<string>("gemini-helium");
+  const [byokKey, setByokKey] = useState<string>("");
+  const [showSettings, setShowSettings] = useState(false);
+  const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
+
+  // 生成流式状态
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [liveAgents, setLiveAgents] = useState<LiveAgentStep[]>(INITIAL_AGENTS);
+  const [streamingCode, setStreamingCode] = useState("");
+  const [streamChars, setStreamChars] = useState(0);
+  const [runError, setRunError] = useState<string | null>(null);
+
+  // 右侧工作台状态
+  const [rightTab, setRightTab] = useState<RightTab>("preview");
+  const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [showDiff, setShowDiff] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [previewErrors, setPreviewErrors] = useState<Array<{ message: string; detail: string }>>(
+    []
+  );
+  const [toast, setToast] = useState<string | null>(null);
+
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+  }, []);
+
+  // 读取会话级 BYOK Key（仅存于当前浏览器 sessionStorage，不落服务端数据库）
+  useEffect(() => {
+    try {
+      const saved = sessionStorage.getItem("atoms_byok_gemini_key");
+      if (saved) setByokKey(saved);
+    } catch {
+      // 忽略无痕模式异常
+    }
+  }, []);
+
+  // 监听预览沙箱 iframe 上报的运行时 JS 报错
+  useEffect(() => {
+    const onMessage = (ev: MessageEvent) => {
+      if (ev.data && ev.data.type === "ATOMS_PREVIEW_ERROR") {
+        setPreviewErrors((prev) => {
+          const next = {
+            message: String(ev.data.message || "Runtime Error"),
+            detail: String(ev.data.detail || ""),
+          };
+          if (prev.some((e) => e.message === next.message)) return prev;
+          return [...prev.slice(-4), next];
+        });
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
+  // 自动滚动聊天区到底部
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [detail?.messages.length, isGenerating, liveAgents]);
+
+  const refreshProjects = useCallback(async () => {
+    const res = await fetch("/api/projects", { cache: "no-store" });
+    if (res.ok) {
+      const data = (await res.json()) as { projects: Project[] };
+      setProjects(data.projects);
+    }
+  }, []);
+
+  const loadProject = useCallback(async (projectId: string) => {
+    const res = await fetch(`/api/projects/${projectId}`, { cache: "no-store" });
+    if (!res.ok) return;
+    const data = (await res.json()) as ProjectDetail;
+    setDetail(data);
+    setSelectedVersionNum(data.project.activeVersion || data.versions[0]?.versionNum || 0);
+    setPreviewErrors([]);
+    setShowDiff(false);
+    setRunError(null);
+    setShowHistoryDrawer(false);
+  }, []);
+
+  const currentVersion: ProjectVersion | null = useMemo(() => {
+    if (!detail || detail.versions.length === 0) return null;
+    return (
+      detail.versions.find((v) => v.versionNum === selectedVersionNum) || detail.versions[0] || null
+    );
+  }, [detail, selectedVersionNum]);
+
+  const previousVersion: ProjectVersion | null = useMemo(() => {
+    if (!detail || !currentVersion) return null;
+    return detail.versions.find((v) => v.versionNum === currentVersion.versionNum - 1) || null;
+  }, [detail, currentVersion]);
+
+  const currentVersionTraces: AgentTrace[] = useMemo(() => {
+    if (!detail || !currentVersion) return [];
+    return detail.traces.filter((t) => t.versionNum === currentVersion.versionNum);
+  }, [detail, currentVersion]);
+
+  // 触发多智能体 SSE 编排流
+  const runGeneration = useCallback(
+    async (projectId: string, promptText: string) => {
+      setIsGenerating(true);
+      setRunError(null);
+      setStreamingCode("");
+      setStreamChars(0);
+      setPreviewErrors([]);
+      setLiveAgents(INITIAL_AGENTS);
+
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (byokKey.trim()) {
+        headers["x-gemini-api-key"] = byokKey.trim();
+      }
+
+      try {
+        const res = await fetch(`/api/projects/${projectId}/generate`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ prompt: promptText, model }),
+        });
+
+        if (!res.ok) {
+          let errMsg = `请求失败 (HTTP ${res.status})`;
+          try {
+            const errJson = (await res.json()) as { error?: string };
+            if (errJson.error) errMsg = errJson.error;
+          } catch {
+            // 忽略 JSON 解析异常
+          }
+          setRunError(errMsg);
+          setIsGenerating(false);
+          return;
+        }
+
+        const reader = res.body?.getReader();
+        if (!reader) {
+          setRunError("浏览器不支持流式响应");
+          setIsGenerating(false);
+          return;
+        }
+
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let sepIdx: number;
+          while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+            const rawEvent = buffer.slice(0, sepIdx).trim();
+            buffer = buffer.slice(sepIdx + 2);
+            if (!rawEvent.startsWith("data:")) continue;
+
+            const jsonStr = rawEvent.replace(/^data:\s*/, "");
+            let evt: SSEEvent;
+            try {
+              evt = JSON.parse(jsonStr) as SSEEvent;
+            } catch {
+              continue;
+            }
+
+            if (evt.type === "agent_start") {
+              setLiveAgents((prev) =>
+                prev.map((a) =>
+                  a.role === evt.role ? { ...a, status: "running", label: evt.label } : a
+                )
+              );
+              if (evt.role === "engineer") {
+                setRightTab("code");
+              }
+            } else if (evt.type === "code_delta") {
+              setStreamingCode((prev) => prev + evt.chunk);
+              setStreamChars(evt.totalChars);
+            } else if (evt.type === "agent_done") {
+              setLiveAgents((prev) =>
+                prev.map((a) =>
+                  a.role === evt.role
+                    ? {
+                        ...a,
+                        status: "done",
+                        label: evt.summary,
+                        durationMs: evt.durationMs,
+                        inputTokens: evt.inputTokens,
+                        outputTokens: evt.outputTokens,
+                        costMicroUsd: evt.costMicroUsd,
+                      }
+                    : a
+                )
+              );
+            } else if (evt.type === "run_complete") {
+              await loadProject(projectId);
+              await refreshProjects();
+              setSelectedVersionNum(evt.version.versionNum);
+              setRightTab("preview");
+              setReloadNonce((n) => n + 1);
+              showToast(`v${evt.version.versionNum} 构建完成并已持久化保存`);
+            } else if (evt.type === "run_error") {
+              setRunError(evt.message);
+            }
+          }
+        }
+      } catch (err) {
+        setRunError(err instanceof Error ? err.message : "网络连接异常");
+      } finally {
+        setIsGenerating(false);
+      }
+    },
+    [byokKey, model, loadProject, refreshProjects, showToast]
+  );
+
+  const handleStartNewProject = async (promptOverride?: string) => {
+    const prompt = (promptOverride ?? launchpadPrompt).trim();
+    if (!prompt || isGenerating) return;
+
+    setRunError(null);
+    const res = await fetch("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt }),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setRunError(err.error || "创建项目失败");
+      return;
+    }
+    const { project } = (await res.json()) as { project: Project };
+    setDetail({
+      project,
+      messages: [
+        {
+          id: 0,
+          projectId: project.id,
+          role: "user",
+          agentName: "",
+          content: prompt,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      versions: [],
+      traces: [],
+    });
+    setLaunchpadPrompt("");
+    await refreshProjects();
+    await runGeneration(project.id, prompt);
+  };
+
+  const handleFollowUp = async (promptOverride?: string) => {
+    if (!detail || isGenerating) return;
+    const prompt = (promptOverride ?? followUpPrompt).trim();
+    if (!prompt) return;
+
+    setFollowUpPrompt("");
+    setDetail((prev) =>
+      prev
+        ? {
+            ...prev,
+            messages: [
+              ...prev.messages,
+              {
+                id: Date.now(),
+                projectId: prev.project.id,
+                role: "user",
+                agentName: "",
+                content: prompt,
+                createdAt: new Date().toISOString(),
+              },
+            ],
+          }
+        : prev
+    );
+    await runGeneration(detail.project.id, prompt);
+  };
+
+  const handleAutoFixPreviewErrors = async () => {
+    if (!detail || previewErrors.length === 0 || isGenerating) return;
+    const errText = previewErrors.map((e) => `${e.message} (${e.detail})`).join("; ");
+    const fixPrompt = `实时预览沙箱捕获到以下运行时报错，请定位原因并彻底修复，同时保持原有交互功能与持久化数据不丢失：${errText}`;
+    await handleFollowUp(fixPrompt);
+  };
+
+  const handleRollbackVersion = async (verNum: number) => {
+    if (!detail) return;
+    const res = await fetch(`/api/projects/${detail.project.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ activeVersion: verNum }),
+    });
+    if (res.ok) {
+      await loadProject(detail.project.id);
+      await refreshProjects();
+      setSelectedVersionNum(verNum);
+      setReloadNonce((n) => n + 1);
+      showToast(`已将线上分享版本切换为 v${verNum}`);
+    }
+  };
+
+  const handleDeleteProject = async (projectId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const res = await fetch(`/api/projects/${projectId}`, { method: "DELETE" });
+    if (res.ok) {
+      if (detail?.project.id === projectId) {
+        setDetail(null);
+      }
+      await refreshProjects();
+      showToast("已删除项目");
+    }
+  };
+
+  const handleCopy = async (text: string, key: string, msg: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      showToast(msg);
+      setTimeout(() => setCopiedKey((k) => (k === key ? null : k)), 2000);
+    } catch {
+      showToast("复制失败，请手动复制");
+    }
+  };
+
+  const handleDownloadHtml = () => {
+    if (!currentVersion || !detail) return;
+    const blob = new Blob([currentVersion.htmlCode], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${detail.project.slug}-v${currentVersion.versionNum}.html`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const shareUrl = useMemo(() => {
+    if (!detail || typeof window === "undefined") return "";
+    return `${window.location.origin}/p/${detail.project.slug}`;
+  }, [detail]);
+
+  const previewIframeSrc = useMemo(() => {
+    if (!detail || !currentVersion) return "";
+    return `/p/${detail.project.slug}?v=${currentVersion.versionNum}&t=${reloadNonce}`;
+  }, [detail, currentVersion, reloadNonce]);
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-[#070b14] text-slate-100">
+      {/* 顶部全局导航栏 */}
+      <header className="flex h-14 shrink-0 items-center justify-between border-b border-slate-800/80 bg-[#0b1020]/90 px-4 backdrop-blur">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              if (!isGenerating) {
+                setDetail(null);
+                setRunError(null);
+              }
+            }}
+            className="flex items-center gap-2 rounded-lg px-2 py-1 text-left transition hover:bg-slate-800/70"
+          >
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-500 via-violet-500 to-cyan-400 shadow-sm shadow-indigo-500/30">
+              <Sparkles className="h-4 w-4 text-white" />
+            </div>
+            <span className="text-sm font-semibold tracking-tight text-white">Atoms Studio</span>
+            <span className="hidden rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 sm:inline-block">
+              Multi-Agent Demo
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowHistoryDrawer((v) => !v)}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-700 hover:text-white"
+          >
+            <FolderKanban className="h-3.5 w-3.5 text-indigo-400" />
+            <span>项目库 ({projects.length})</span>
+          </button>
+
+          {detail && (
+            <button
+              type="button"
+              disabled={isGenerating}
+              onClick={() => {
+                setDetail(null);
+                setRunError(null);
+              }}
+              className="hidden items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-700 hover:text-white disabled:opacity-40 sm:flex"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>新建想法</span>
+            </button>
+          )}
+        </div>
+
+        {/* 中间项目名与版本选择器 */}
+        {detail && (
+          <div className="hidden items-center gap-2 md:flex">
+            <span className="max-w-[220px] truncate text-sm font-medium text-slate-200">
+              {detail.project.title}
+            </span>
+            {detail.versions.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  aria-label="选择应用版本"
+                  value={selectedVersionNum}
+                  onChange={(e) => {
+                    setSelectedVersionNum(Number(e.target.value));
+                    setPreviewErrors([]);
+                    setReloadNonce((n) => n + 1);
+                  }}
+                  className="rounded-md border border-slate-700/80 bg-slate-900 px-2 py-1 text-xs font-mono text-indigo-300 focus:border-indigo-500 focus:outline-none"
+                >
+                  {detail.versions.map((v) => (
+                    <option key={v.versionNum} value={v.versionNum}>
+                      v{v.versionNum}
+                      {v.versionNum === detail.project.activeVersion ? " (线上)" : ""}
+                    </option>
+                  ))}
+                </select>
+
+                {selectedVersionNum > 0 &&
+                  selectedVersionNum !== detail.project.activeVersion && (
+                    <button
+                      type="button"
+                      onClick={() => handleRollbackVersion(selectedVersionNum)}
+                      className="flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs text-amber-300 transition hover:bg-amber-500/20"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>设为线上版本</span>
+                    </button>
+                  )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 右侧分享与模型设置 */}
+        <div className="flex items-center gap-2">
+          {detail && detail.project.activeVersion > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  handleCopy(shareUrl, "share", "独立试玩链接已复制！发给任何人打开数据都会持久同步")
+                }
+                className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm shadow-indigo-600/30 transition hover:bg-indigo-500"
+              >
+                {copiedKey === "share" ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Share2 className="h-3.5 w-3.5" />
+                )}
+                <span>分享链接</span>
+              </button>
+              <a
+                href={`/p/${detail.project.slug}?v=${selectedVersionNum || detail.project.activeVersion}`}
+                target="_blank"
+                rel="noreferrer"
+                className="hidden items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-600 hover:text-white sm:flex"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>独立打开</span>
+              </a>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowSettings(true)}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-700 hover:text-white"
+            title="模型与 API Key 设置"
+          >
+            <Settings className="h-3.5 w-3.5 text-slate-400" />
+            <span className="hidden font-mono sm:inline">{model}</span>
+          </button>
+        </div>
+      </header>
+
+      {/* 历史项目抽屉 */}
+      {showHistoryDrawer && (
+        <div className="fixed inset-0 z-40 flex bg-black/50 backdrop-blur-xs" onClick={() => setShowHistoryDrawer(false)}>
+          <div
+            className="flex h-full w-80 flex-col border-r border-slate-800 bg-[#0c1222] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <History className="h-4 w-4 text-indigo-400" />
+                <span>持久化项目库（SQLite）</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowHistoryDrawer(false)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-3 space-y-2">
+              {projects.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-slate-800 p-6 text-center text-xs text-slate-500">
+                  暂无历史项目，输入你的第一个产品想法开始构建吧。
+                </div>
+              ) : (
+                projects.map((p) => (
+                  <div
+                    key={p.id}
+                    onClick={() => loadProject(p.id)}
+                    className={`group flex cursor-pointer items-start justify-between rounded-xl border p-3 transition ${
+                      detail?.project.id === p.id
+                        ? "border-indigo-500/60 bg-indigo-500/10"
+                        : "border-slate-800/80 bg-slate-900/50 hover:border-slate-700 hover:bg-slate-900"
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1 pr-2">
+                      <div className="truncate text-xs font-medium text-slate-100">{p.title}</div>
+                      <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-400">
+                        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                          v{p.activeVersion}
+                        </span>
+                        <span>{new Date(p.updatedAt).toLocaleString("zh-CN", { hour12: false })}</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => handleDeleteProject(p.id, e)}
+                      className="rounded p-1 text-slate-500 opacity-0 transition hover:bg-rose-500/20 hover:text-rose-400 group-hover:opacity-100"
+                      title="删除项目"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 主体：未选项目显示 Launchpad，已选项目显示双栏工作台 */}
+      {!detail ? (
+        <main className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-10">
+          <div className="w-full max-w-3xl space-y-8">
+            <div className="text-center space-y-3">
+              <div className="inline-flex items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs text-indigo-300">
+                <Bot className="h-3.5 w-3.5" />
+                <span>Emma (PM) · Bob (Architect) · Alex (Engineer) · Iris (QA Harness)</span>
+              </div>
+              <h1 className="bg-gradient-to-r from-white via-slate-100 to-indigo-300 bg-clip-text text-3xl font-bold tracking-tight text-transparent sm:text-5xl">
+                把一个想法，变成可上线的应用
+              </h1>
+              <p className="mx-auto max-w-xl text-sm text-slate-400 sm:text-base">
+                无需注册，输入需求即可观察 4 位 AI Agent 实时协同规划、编码、语法门禁校验，并自动接入{" "}
+                <code className="rounded bg-slate-800 px-1.5 py-0.5 text-xs text-cyan-300">
+                  AtomsDB
+                </code>{" "}
+                服务端持久化与独立分享链接。
+              </p>
+            </div>
+
+            {/* 中心需求输入框 */}
+            <div className="rounded-2xl border border-slate-700/80 bg-[#0d1426] p-3 shadow-2xl shadow-indigo-950/30 focus-within:border-indigo-500/70">
+              <textarea
+                rows={4}
+                value={launchpadPrompt}
+                onChange={(e) => setLaunchpadPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    handleStartNewProject();
+                  }
+                }}
+                placeholder="例如：帮我做一个带月度预算预警、分类环形图和 CSV 导出的个人财务记账工具..."
+                className="w-full resize-none bg-transparent px-2 py-1.5 text-sm leading-relaxed text-slate-100 placeholder-slate-500 focus:outline-none"
+              />
+              <div className="mt-2 flex items-center justify-between border-t border-slate-800/80 pt-2.5">
+                <div className="flex items-center gap-2 text-xs text-slate-500">
+                  <span className="rounded bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-400">
+                    {model}
+                  </span>
+                  <span className="hidden sm:inline">⌘ + Enter 立即生成</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={!launchpadPrompt.trim() || isGenerating}
+                  onClick={() => handleStartNewProject()}
+                  className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-indigo-600/25 transition hover:from-indigo-500 hover:to-violet-500 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {isGenerating ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  <span>启动多智能体构建</span>
+                </button>
+              </div>
+            </div>
+
+            {runError && (
+              <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>{runError}</span>
+              </div>
+            )}
+
+            {/* 一键精选模板 */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <span className="font-medium text-slate-300">一键试玩精选模板（免写 Prompt）</span>
+                <span>生成后均可多轮对话继续迭代</span>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {STARTER_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => handleStartNewProject(tpl.prompt)}
+                    className="group rounded-xl border border-slate-800/90 bg-slate-900/50 p-4 text-left transition hover:border-indigo-500/50 hover:bg-slate-900"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="rounded-md bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
+                        {tpl.badge}
+                      </span>
+                      <ArrowUp className="h-3.5 w-3.5 rotate-45 text-slate-600 transition group-hover:text-indigo-400" />
+                    </div>
+                    <div className="mt-2 text-sm font-semibold text-slate-100">{tpl.title}</div>
+                    <p className="mt-1 text-xs leading-relaxed text-slate-400">{tpl.description}</p>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* 最近生成的持久化项目快捷入口 */}
+            {projects.length > 0 && (
+              <div className="space-y-2.5 pt-2">
+                <div className="text-xs font-medium text-slate-400">最近构建的应用（刷新/跨设备持久保存）</div>
+                <div className="flex flex-wrap gap-2">
+                  {projects.slice(0, 6).map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => loadProject(p.id)}
+                      className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-1.5 text-xs text-slate-300 transition hover:border-indigo-500/40 hover:text-white"
+                    >
+                      <Layers className="h-3.5 w-3.5 text-indigo-400" />
+                      <span className="max-w-[160px] truncate">{p.title}</span>
+                      <span className="font-mono text-[10px] text-slate-500">v{p.activeVersion}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </main>
+      ) : (
+        <main className="flex min-h-0 flex-1 flex-col lg:flex-row">
+          {/* 左侧：多智能体协作时间线 + 多轮对话迭代 */}
+          <section className="flex h-[46vh] w-full flex-col border-b border-slate-800/80 bg-[#0a0f1d] lg:h-full lg:w-[390px] lg:shrink-0 lg:border-r lg:border-b-0 xl:w-[430px]">
+            {/* 实时 Multi-Agent 编排进度卡片 */}
+            <div className="border-b border-slate-800/80 bg-[#0d1426]/80 p-3">
+              <div className="mb-2 flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-200">
+                  {isGenerating ? "多智能体协同构建中..." : "多智能体流水线状态"}
+                </span>
+                {isGenerating ? (
+                  <span className="flex items-center gap-1 font-mono text-[11px] text-indigo-300">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    {streamChars > 0 ? `${streamChars.toLocaleString()} chars` : "编排中"}
+                  </span>
+                ) : currentVersion ? (
+                  <span className="font-mono text-[11px] text-emerald-400">
+                    v{currentVersion.versionNum} · {(currentVersion.durationMs / 1000).toFixed(1)}s ·{" "}
+                    {formatCost(currentVersion.costMicroUsd)}
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="space-y-1.5">
+                {(isGenerating
+                  ? liveAgents
+                  : currentVersionTraces.length > 0
+                  ? currentVersionTraces.map((t) => ({
+                      role: t.agentRole,
+                      name: t.agentName,
+                      status: (t.status === "error" ? "error" : "done") as LiveAgentStep["status"],
+                      label: t.summary,
+                      durationMs: t.durationMs,
+                      costMicroUsd: t.costMicroUsd,
+                    }))
+                  : INITIAL_AGENTS
+                ).map((step) => (
+                  <div
+                    key={step.role}
+                    className={`flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                      step.status === "running"
+                        ? "border-indigo-500/60 bg-indigo-500/10"
+                        : step.status === "done"
+                        ? "border-slate-800/80 bg-slate-900/60"
+                        : step.status === "error"
+                        ? "border-rose-500/40 bg-rose-500/10"
+                        : "border-slate-800/50 bg-slate-900/20 opacity-60"
+                    }`}
+                  >
+                    <div className="mt-0.5 shrink-0">
+                      {step.status === "running" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                      ) : step.status === "done" ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : step.status === "error" ? (
+                        <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
+                      ) : (
+                        <div className="h-3.5 w-3.5 rounded-full border border-slate-600" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-200">{step.name}</span>
+                        {typeof step.durationMs === "number" && (
+                          <span className="font-mono text-[10px] text-slate-400">
+                            {(step.durationMs / 1000).toFixed(1)}s
+                          </span>
+                        )}
+                      </div>
+                      <p className="truncate text-[11px] text-slate-400" title={step.label}>
+                        {step.label}
+                      </p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 对话消息记录 */}
+            <div className="flex-1 space-y-3 overflow-y-auto p-3">
+              {detail.messages.map((m) => (
+                <div
+                  key={m.id}
+                  className={`rounded-xl px-3 py-2.5 text-xs leading-relaxed ${
+                    m.role === "user"
+                      ? "ml-6 bg-indigo-600/20 text-indigo-100 border border-indigo-500/30"
+                      : m.role === "system"
+                      ? "border border-rose-500/30 bg-rose-500/10 text-rose-200"
+                      : "mr-4 border border-slate-800 bg-slate-900/80 text-slate-200"
+                  }`}
+                >
+                  <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    {m.role === "user" ? "你的需求" : m.agentName || "Atoms Team"}
+                  </div>
+                  <div className="whitespace-pre-wrap">{m.content}</div>
+                </div>
+              ))}
+
+              {runError && (
+                <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+                  <div className="font-semibold">执行遇到异常</div>
+                  <div className="mt-1">{runError}</div>
+                </div>
+              )}
+
+              {/* 沙箱运行时错误自动捕获 + 一键 AI 修复条 */}
+              {previewErrors.length > 0 && !isGenerating && (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-semibold">
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                      预览沙箱捕获到 {previewErrors.length} 条运行时错误
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleAutoFixPreviewErrors}
+                      className="flex items-center gap-1 rounded-md bg-amber-500 px-2 py-1 text-[11px] font-semibold text-slate-950 transition hover:bg-amber-400"
+                    >
+                      <Wrench className="h-3 w-3" />
+                      <span>一键 AI 自愈修复</span>
+                    </button>
+                  </div>
+                  <div className="mt-1.5 font-mono text-[11px] text-amber-300/90">
+                    {previewErrors[0].message}
+                  </div>
+                </div>
+              )}
+
+              <div ref={chatEndRef} />
+            </div>
+
+            {/* 底部多轮迭代输入区 */}
+            <div className="border-t border-slate-800/80 bg-[#0c1222] p-3">
+              {!isGenerating && detail.versions.length > 0 && (
+                <div className="mb-2 flex gap-1.5 overflow-x-auto pb-1">
+                  {QUICK_REFINEMENTS.map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => handleFollowUp(chip)}
+                      className="shrink-0 rounded-full border border-slate-800 bg-slate-900/90 px-2.5 py-1 text-[11px] text-slate-400 transition hover:border-indigo-500/50 hover:text-indigo-200"
+                    >
+                      + {chip.slice(0, 14)}…
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="flex items-end gap-2 rounded-xl border border-slate-700/80 bg-slate-950/70 p-2 focus-within:border-indigo-500">
+                <textarea
+                  rows={2}
+                  disabled={isGenerating}
+                  value={followUpPrompt}
+                  onChange={(e) => setFollowUpPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      handleFollowUp();
+                    }
+                  }}
+                  placeholder="继续迭代修改（例如：增加导出 CSV 按钮、改成深色风格...）"
+                  className="flex-1 resize-none bg-transparent px-1 text-xs leading-relaxed text-slate-100 placeholder-slate-500 focus:outline-none disabled:opacity-50"
+                />
+                <button
+                  type="button"
+                  disabled={!followUpPrompt.trim() || isGenerating}
+                  onClick={() => handleFollowUp()}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
+                  title="发送迭代需求 (⌘+Enter)"
+                >
+                  {isGenerating ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ArrowUp className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* 右侧：实时沙箱预览 / 源码与 Diff / PRD 与遥测 */}
+          <section className="flex min-h-0 flex-1 flex-col bg-[#060911]">
+            {/* 工作台标签栏 */}
+            <div className="flex h-11 shrink-0 items-center justify-between border-b border-slate-800/80 bg-[#0b1020] px-3">
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setRightTab("preview")}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    rightTab === "preview"
+                      ? "bg-indigo-500/20 text-indigo-300"
+                      : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+                  }`}
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                  <span>实时预览</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRightTab("code")}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    rightTab === "code"
+                      ? "bg-indigo-500/20 text-indigo-300"
+                      : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+                  }`}
+                >
+                  <Code2 className="h-3.5 w-3.5" />
+                  <span>源码</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRightTab("plan")}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    rightTab === "plan"
+                      ? "bg-indigo-500/20 text-indigo-300"
+                      : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+                  }`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>方案 & QA 遥测</span>
+                  {currentVersion?.qaReport && (
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                        currentVersion.qaReport.passed
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-amber-500/20 text-amber-300"
+                      }`}
+                    >
+                      {currentVersion.qaReport.score}
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {/* 工具栏动作 */}
+              <div className="flex items-center gap-1.5">
+                {rightTab === "preview" && currentVersion && (
+                  <>
+                    <div className="flex rounded-lg border border-slate-800 bg-slate-900 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setViewport("desktop")}
+                        className={`rounded-md p-1 transition ${
+                          viewport === "desktop"
+                            ? "bg-slate-700 text-white"
+                            : "text-slate-400 hover:text-white"
+                        }`}
+                        title="桌面视口"
+                      >
+                        <Monitor className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setViewport("mobile")}
+                        className={`rounded-md p-1 transition ${
+                          viewport === "mobile"
+                            ? "bg-slate-700 text-white"
+                            : "text-slate-400 hover:text-white"
+                        }`}
+                        title="手机视口 (390px)"
+                      >
+                        <Smartphone className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewErrors([]);
+                        setReloadNonce((n) => n + 1);
+                      }}
+                      className="rounded-lg border border-slate-800 bg-slate-900 p-1.5 text-slate-400 transition hover:text-white"
+                      title="重新加载预览"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                )}
+
+                {rightTab === "code" && currentVersion && (
+                  <>
+                    {previousVersion && (
+                      <button
+                        type="button"
+                        onClick={() => setShowDiff((v) => !v)}
+                        className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs transition ${
+                          showDiff
+                            ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
+                            : "border-slate-800 bg-slate-900 text-slate-300 hover:text-white"
+                        }`}
+                      >
+                        <GitCompare className="h-3.5 w-3.5" />
+                        <span>
+                          {showDiff
+                            ? "退出对比"
+                            : `对比 v${previousVersion.versionNum}→v${currentVersion.versionNum}`}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopy(currentVersion.htmlCode, "code", "完整 HTML 源码已复制")
+                      }
+                      className="flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 transition hover:text-white"
+                    >
+                      {copiedKey === "code" ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      <span>复制</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadHtml}
+                      className="flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 transition hover:text-white"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>导出 HTML</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* 工作台主视图区 */}
+            <div className="relative min-h-0 flex-1 overflow-hidden">
+              {rightTab === "preview" && (
+                <div className="flex h-full w-full items-center justify-center bg-[#060911] p-2">
+                  {currentVersion ? (
+                    <div
+                      className={`h-full overflow-hidden rounded-xl border border-slate-800 bg-white shadow-2xl transition-all ${
+                        viewport === "mobile" ? "w-[390px] max-w-full" : "w-full"
+                      }`}
+                    >
+                      <iframe
+                        key={previewIframeSrc}
+                        src={previewIframeSrc}
+                        title={detail.project.title}
+                        sandbox="allow-scripts allow-forms allow-modals allow-downloads allow-same-origin"
+                        className="h-full w-full border-0"
+                      />
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-center gap-3 text-center text-slate-400">
+                      <Loader2 className="h-8 w-8 animate-spin text-indigo-400" />
+                      <div className="text-sm font-medium text-slate-200">
+                        AI Agent 团队正在实时构建你的应用...
+                      </div>
+                      <p className="max-w-sm text-xs text-slate-500">
+                        可在上方切换至「源码」标签实时观看 Alex 流式编写代码。
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {rightTab === "code" && (
+                <div className="h-full overflow-hidden">
+                  {showDiff && previousVersion && currentVersion ? (
+                    <DiffViewer
+                      oldLabel={`v${previousVersion.versionNum}`}
+                      newLabel={`v${currentVersion.versionNum}`}
+                      oldCode={previousVersion.htmlCode}
+                      newCode={currentVersion.htmlCode}
+                    />
+                  ) : (
+                    <pre className="h-full overflow-auto bg-[#080c17] p-4 font-mono text-xs leading-5 text-slate-200">
+                      <code>
+                        {isGenerating && streamingCode
+                          ? streamingCode
+                          : currentVersion?.htmlCode || "// 等待 Alex 开始编写代码..."}
+                      </code>
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              {rightTab === "plan" && (
+                <div className="h-full space-y-5 overflow-y-auto p-5">
+                  {currentVersion?.prd ? (
+                    <PrdCard prd={currentVersion.prd} />
+                  ) : (
+                    <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 text-xs text-slate-400">
+                      暂无 PRD 数据（正在生成或尚未完成第一版）。
+                    </div>
+                  )}
+
+                  {currentVersion?.architectureMd && (
+                    <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+                      <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-cyan-300">
+                        Bob · 系统架构与 AtomsDB 持久化方案
+                      </h3>
+                      <div className="whitespace-pre-wrap text-xs leading-relaxed text-slate-300">
+                        {currentVersion.architectureMd}
+                      </div>
+                    </div>
+                  )}
+
+                  {currentVersion?.qaReport && <QaCard report={currentVersion.qaReport} />}
+
+                  {currentVersionTraces.length > 0 && (
+                    <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+                      <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-indigo-300">
+                        Agent 执行轨迹与 Micro-USD 成本遥测（v{currentVersion?.versionNum}）
+                      </h3>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="border-b border-slate-800 text-[11px] text-slate-400">
+                            <tr>
+                              <th className="py-1.5 pr-3">Agent</th>
+                              <th className="py-1.5 pr-3">耗时</th>
+                              <th className="py-1.5 pr-3">Input / Output Tokens</th>
+                              <th className="py-1.5">成本 (USD)</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800/60 font-mono text-[11px]">
+                            {currentVersionTraces.map((t) => (
+                              <tr key={t.id}>
+                                <td className="py-2 pr-3 font-sans text-slate-200">{t.agentName}</td>
+                                <td className="py-2 pr-3 text-slate-300">
+                                  {(t.durationMs / 1000).toFixed(2)}s
+                                </td>
+                                <td className="py-2 pr-3 text-slate-400">
+                                  {t.inputTokens.toLocaleString()} / {t.outputTokens.toLocaleString()}
+                                </td>
+                                <td className="py-2 text-emerald-300">
+                                  {formatCost(t.costMicroUsd)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+        </main>
+      )}
+
+      {/* 设置弹窗：切换 Gemini 模型 & 可选 BYOK Key */}
+      {showSettings && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          onClick={() => setShowSettings(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-800 bg-[#0d1426] p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">模型与 API 守门设置</h2>
+              <button
+                type="button"
+                onClick={() => setShowSettings(false)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4 space-y-4 text-xs">
+              <div>
+                <label className="mb-1.5 block font-medium text-slate-300">
+                  Gemini 驱动模型（Interactions API）
+                </label>
+                <select
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="gemini-helium">gemini-helium（推荐：快且高性价比）</option>
+                  <option value="gemini-4-neon">gemini-4-neon（前沿强推理）</option>
+                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（极速轻量）</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1.5 block font-medium text-slate-300">
+                  自定义 Gemini API Key（可选 BYOK，留空则使用服务端免费试用额度）
+                </label>
+                <input
+                  type="password"
+                  value={byokKey}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setByokKey(val);
+                    try {
+                      if (val.trim()) sessionStorage.setItem("atoms_byok_gemini_key", val.trim());
+                      else sessionStorage.removeItem("atoms_byok_gemini_key");
+                    } catch {
+                      // 忽略无痕模式异常
+                    }
+                  }}
+                  placeholder="AIza...（仅存于当前浏览器会话，不入库）"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+                <p className="mt-1.5 text-[11px] text-slate-500">
+                  服务端内置 Key 已启用 IP 限流与日预算硬熔断保护；如使用自有 Key 则无公共额度限制。
+                </p>
+              </div>
+              <div className="flex justify-end pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSettings(false);
+                    showToast(`已切换模型为 ${model}`);
+                  }}
+                  className="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white hover:bg-indigo-500"
+                >
+                  保存设置
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 全局 Toast 提示 */}
+      {toast && (
+        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl border border-indigo-500/40 bg-[#0f172a] px-4 py-2.5 text-xs font-medium text-indigo-100 shadow-xl">
+          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+          <span>{toast}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PrdCard({ prd }: { prd: PRD }) {
+  return (
+    <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
+            Emma · 产品规格说明（PRD）
+          </h3>
+          <div className="mt-1 text-base font-bold text-white">{prd.appName}</div>
+          <p className="text-xs text-slate-400">{prd.tagline}</p>
+        </div>
+        <span className="rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] text-slate-300">
+          {prd.targetUsers}
+        </span>
+      </div>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+        <div>
+          <div className="mb-1 text-[11px] font-medium text-slate-400">核心交互功能</div>
+          <ul className="list-disc space-y-1 pl-4 text-xs text-slate-200">
+            {prd.coreFeatures.map((f, i) => (
+              <li key={i}>{f}</li>
+            ))}
+          </ul>
+        </div>
+        <div className="space-y-2">
+          <div>
+            <div className="mb-1 text-[11px] font-medium text-slate-400">视觉风格</div>
+            <div className="text-xs text-slate-300">{prd.uiStyle}</div>
+          </div>
+          <div>
+            <div className="mb-1 text-[11px] font-medium text-slate-400">持久化键名（AtomsDB）</div>
+            <div className="flex flex-wrap gap-1.5">
+              {prd.persistenceKeys.map((k, i) => (
+                <code
+                  key={i}
+                  className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-cyan-300"
+                >
+                  {k}
+                </code>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function QaCard({ report }: { report: QAReport }) {
+  return (
+    <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <div className="mb-3 flex items-center justify-between">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
+          Iris · 确定性 QA 门禁报告（vm.Script + 安全沙箱）
+        </h3>
+        <span
+          className={`rounded-full px-2.5 py-0.5 font-mono text-xs font-semibold ${
+            report.passed
+              ? "bg-emerald-500/20 text-emerald-300"
+              : "bg-amber-500/20 text-amber-300"
+          }`}
+        >
+          {report.score} / 100{report.repaired ? " · 已自动修复" : ""}
+        </span>
+      </div>
+      <div className="space-y-2">
+        {report.checks.map((c) => (
+          <div
+            key={c.id}
+            className="flex items-start gap-2.5 rounded-lg border border-slate-800/80 bg-slate-950/50 px-3 py-2 text-xs"
+          >
+            {c.passed ? (
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            ) : (
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+            )}
+            <div>
+              <div className="font-medium text-slate-200">{c.label}</div>
+              <div className="text-[11px] text-slate-400">{c.detail}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
