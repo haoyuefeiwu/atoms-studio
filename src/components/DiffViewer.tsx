@@ -7,13 +7,20 @@ interface DiffLine {
   text: string;
 }
 
-// 轻量行级 Diff 计算（面向中小型单文件 HTML 版本对比，零外部依赖）
-function computeLineDiff(oldText: string, newText: string): DiffLine[] {
+const MAX_DIFF_LINES = 600;
+
+// 轻量行级 Diff 计算（超长文件自动截断并显式向用户标注截断行数）
+function computeLineDiff(oldText: string, newText: string): {
+  lines: DiffLine[];
+  truncated: boolean;
+  totalOldLines: number;
+  totalNewLines: number;
+} {
   const a = oldText.split("\n");
   const b = newText.split("\n");
-  const maxLines = 600;
-  const aSlice = a.slice(0, maxLines);
-  const bSlice = b.slice(0, maxLines);
+  const truncated = a.length > MAX_DIFF_LINES || b.length > MAX_DIFF_LINES;
+  const aSlice = a.slice(0, MAX_DIFF_LINES);
+  const bSlice = b.slice(0, MAX_DIFF_LINES);
 
   const m = aSlice.length;
   const n = bSlice.length;
@@ -51,7 +58,12 @@ function computeLineDiff(oldText: string, newText: string): DiffLine[] {
   while (j < n) {
     result.push({ type: "add", text: bSlice[j++] });
   }
-  return result;
+  return {
+    lines: result,
+    truncated,
+    totalOldLines: a.length,
+    totalNewLines: b.length,
+  };
 }
 
 export function DiffViewer({
@@ -65,15 +77,15 @@ export function DiffViewer({
   oldCode: string;
   newCode: string;
 }) {
-  const { lines, added, removed } = useMemo(() => {
+  const { lines, added, removed, truncated, totalOldLines, totalNewLines } = useMemo(() => {
     const diff = computeLineDiff(oldCode, newCode);
     let addCount = 0;
     let delCount = 0;
-    for (const l of diff) {
+    for (const l of diff.lines) {
       if (l.type === "add") addCount++;
       else if (l.type === "del") delCount++;
     }
-    return { lines: diff, added: addCount, removed: delCount };
+    return { ...diff, added: addCount, removed: delCount };
   }, [oldCode, newCode]);
 
   return (
@@ -88,6 +100,11 @@ export function DiffViewer({
           <span className="text-rose-400">-{removed}</span>
         </div>
       </div>
+      {truncated && (
+        <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-[11px] text-amber-300">
+          源码超过 {MAX_DIFF_LINES} 行（原版 {totalOldLines} 行 / 新版 {totalNewLines} 行），当前仅展示前 {MAX_DIFF_LINES} 行差异对比。
+        </div>
+      )}
       <div className="flex-1 overflow-auto bg-[#090d18] p-3 font-mono text-xs leading-5">
         {lines.map((line, idx) => (
           <div

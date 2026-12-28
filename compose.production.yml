@@ -1,8 +1,45 @@
 services:
+  # 1. 物理隔离的无外网后端沙箱执行器 Sidecar：
+  # - 仅接入 internal: true 私有网络（无公网路由、无法访问云元数据或外部主机）
+  # - read_only 只读根文件系统 + 32MB tmpfs 一次性临时工作区（执行完即删）
+  # - 无 SQLite 卷挂载、无 GEMINI_API_KEY、降权 cap_drop ALL + no-new-privileges + cgroup 硬限额
+  sandbox:
+    image: atoms-studio-sandbox:${ATOMS_RELEASE:-latest}
+    container_name: atoms-studio-sandbox
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 64
+    environment:
+      NODE_ENV: production
+      SANDBOX_PORT: "3091"
+      SANDBOX_WORK_ROOT: /tmp/atoms-sandbox-runs
+      SANDBOX_MAX_CONCURRENT: "4"
+      SANDBOX_INTERNAL_TOKEN: "${SANDBOX_INTERNAL_TOKEN:?SANDBOX_INTERNAL_TOKEN must be set}"
+    networks:
+      - sandbox_internal
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3091/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  # 2. 主全栈工作台（同时连接默认出网与私有 sandbox_internal 桥）
   web:
     image: atoms-studio:${ATOMS_RELEASE:-latest}
     container_name: atoms-studio-web
     restart: unless-stopped
+    depends_on:
+      sandbox:
+        condition: service_healthy
     env_file:
       - .env.production
     environment:
@@ -10,16 +47,25 @@ services:
       PORT: "3090"
       HOSTNAME: "0.0.0.0"
       DATA_DIR: /app/data
+      SANDBOX_EXECUTOR_URL: "http://sandbox:3091"
+      SANDBOX_INTERNAL_TOKEN: "${SANDBOX_INTERNAL_TOKEN:?SANDBOX_INTERNAL_TOKEN must be set}"
     ports:
       - "127.0.0.1:3090:3090"
     volumes:
       - atoms_studio_data:/app/data
+    networks:
+      - default
+      - sandbox_internal
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3090/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 15s
+
+networks:
+  sandbox_internal:
+    internal: true
 
 volumes:
   atoms_studio_data:

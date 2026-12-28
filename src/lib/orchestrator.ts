@@ -1,12 +1,11 @@
 import {
+  archiveImmutableVersionFiles,
   buildDefaultBackendModule,
-  materializeSandboxWorkspace,
   runSandboxVerification,
 } from "./backend-sandbox";
-import { estimateCostMicroUsd, recordDailySpend } from "./costgate";
+import { type BudgetReservation, estimateCostMicroUsd } from "./costgate";
 import {
   addMessage,
-  getNextVersionNum,
   getProjectById,
   getVersion,
   saveAgentTrace,
@@ -26,7 +25,7 @@ import type {
 } from "./types";
 
 // 4 智能体协同编排器（还原 MetaGPT / Atoms.dev 核心团队协作链路）：
-// Emma (PM) -> Bob (Architect) -> Alex (Full-Stack Engineer, 流式出码) -> Iris (QA Harness + 自动修复)
+// Emma (PM) -> Bob (Architect) -> Alex (Full-Stack Engineer, 流式出码 + 隔离后端模块) -> Iris (QA 门禁 + 真实无网后端沙箱 6/6 逃逸自测 + 硬发布门禁)
 
 function parsePrdJson(raw: string, fallbackPrompt: string): PRD {
   const cleaned = raw
@@ -43,7 +42,7 @@ function parsePrdJson(raw: string, fallbackPrompt: string): PRD {
       coreFeatures:
         Array.isArray(obj.coreFeatures) && obj.coreFeatures.length > 0
           ? obj.coreFeatures.map(String)
-          : ["核心交互界面", "实时状态更新", "数据持久化存储"],
+          : ["核心交互界面", "实时状态更新", "跨设备数据持久化与隔离后端联动"],
       dataEntities:
         Array.isArray(obj.dataEntities) && obj.dataEntities.length > 0
           ? obj.dataEntities.map(String)
@@ -59,7 +58,7 @@ function parsePrdJson(raw: string, fallbackPrompt: string): PRD {
       appName: fallbackPrompt.slice(0, 24),
       tagline: "AI 多智能体生成的交互式 Web 应用",
       targetUsers: "产品使用者",
-      coreFeatures: ["核心业务交互", "实时视图反馈", "跨刷新持久化数据"],
+      coreFeatures: ["核心业务交互", "实时视图反馈", "跨设备持久化与隔离后端服务"],
       dataEntities: ["records"],
       uiStyle: "现代极简暗/亮色平衡设计",
       persistenceKeys: ["app_state"],
@@ -78,10 +77,14 @@ function extractJsFromModelOutput(raw: string): string {
 
 export async function runMultiAgentPipeline(params: {
   projectId: string;
+  versionNum: number;
+  previousStatus: Project["status"];
+  baseVersionNum?: number;
   userPrompt: string;
   apiKey: string;
   isByok: boolean;
   requestedModel?: string;
+  budgetReservation?: BudgetReservation;
   emit: (evt: SSEEvent) => void;
 }): Promise<{ project: Project; version: ProjectVersion; traces: AgentTrace[] }> {
   const project = getProjectById(params.projectId);
@@ -90,9 +93,9 @@ export async function runMultiAgentPipeline(params: {
   }
 
   const model = sanitizeModel(params.requestedModel);
-  const versionNum = getNextVersionNum(project.id);
-  const previousVersion =
-    project.activeVersion > 0 ? getVersion(project.id, project.activeVersion) : null;
+  const versionNum = params.versionNum;
+  const targetBaseVer = params.baseVersionNum || project.activeVersion;
+  const previousVersion = targetBaseVer > 0 ? getVersion(project.id, targetBaseVer) : null;
   const isIteration = Boolean(previousVersion);
 
   const pipelineStart = Date.now();
@@ -101,11 +104,10 @@ export async function runMultiAgentPipeline(params: {
   let totalCostMicroUsd = 0;
   const savedTraces: AgentTrace[] = [];
 
-  updateProjectMeta(project.id, { status: "generating" });
-  addMessage(project.id, "user", params.userPrompt);
-  params.emit({ type: "run_start", projectId: project.id, versionNum, model });
-
   try {
+    addMessage(project.id, "user", params.userPrompt);
+    params.emit({ type: "run_start", projectId: project.id, versionNum, model });
+
     // =========================================================================
     // Stage 1: Emma (Product Manager) — 需求分析与结构化 PRD
     // =========================================================================
@@ -140,7 +142,7 @@ export async function runMultiAgentPipeline(params: {
   "coreFeatures": ["3到5条清晰可交互的功能点"],
   "dataEntities": ["核心数据实体名"],
   "uiStyle": "视觉风格与配色方向",
-  "persistenceKeys": ["用于 AtomsDB/localStorage 持久化的键名数组"]
+  "persistenceKeys": ["用于 AtomsDB 服务端持久化的键名数组"]
 }`,
       input: pmPrompt,
     });
@@ -180,13 +182,13 @@ export async function runMultiAgentPipeline(params: {
     });
 
     // =========================================================================
-    // Stage 2: Bob (System Architect) — 架构、状态流转与持久化契约设计
+    // Stage 2: Bob (System Architect) — 架构、前后端沙箱契约与持久化设计
     // =========================================================================
     params.emit({
       type: "agent_start",
       role: "architect",
       name: "Bob · 架构师",
-      label: "设计组件拆分、状态机与 AtomsDB 持久化契约...",
+      label: "设计组件拆分、AtomsDB 持久化与隔离后端契约...",
     });
 
     const archStart = Date.now();
@@ -194,10 +196,10 @@ export async function runMultiAgentPipeline(params: {
       apiKey: params.apiKey,
       model,
       temperature: 0.25,
-      systemInstruction: `你是 Atoms Studio 的系统架构师 Bob。请基于 PRD 输出一份极简、可直接指导前端工程师编码的技术设计方案（Markdown，控制在 260 字以内），包含：
+      systemInstruction: `你是 Atoms Studio 的系统架构师 Bob。请基于 PRD 输出一份极简、可直接指导全栈工程师编码的技术设计方案（Markdown，控制在 260 字以内），包含：
 1. 页面布局与核心组件模块；
-2. 状态结构与数据持久化方案（优先异步调用全局 window.AtomsDB.get/set，并兼容 localStorage）；
-3. 关键交互与边界兜底（空状态、表单校验、响应式布局）。`,
+2. 状态结构与跨设备持久化方案（严格使用 window.AtomsDB.get/set）；
+3. 前端如何调用隔离后端服务 window.AtomsBackend.invoke("summary" / "echo_validate" / "export_summary_csv") 展示服务端实时状态与导出能力。`,
       input: `PRD：\n${JSON.stringify(prd, null, 2)}\n\n原始用户需求：${params.userPrompt}`,
     });
 
@@ -212,7 +214,7 @@ export async function runMultiAgentPipeline(params: {
     totalOutputTokens += archRes.usage.outputTokens;
     totalCostMicroUsd += archCost;
 
-    const archSummary = `已完成模块拆分与 AtomsDB 持久化契约设计（${architectureMd.length} 字）`;
+    const archSummary = `已完成组件、AtomsDB 持久化与隔离后端契约设计（${architectureMd.length} 字）`;
     savedTraces.push(
       saveAgentTrace({
         projectId: project.id,
@@ -240,27 +242,27 @@ export async function runMultiAgentPipeline(params: {
     });
 
     // =========================================================================
-    // Stage 3: Alex (Full-Stack Engineer) — 流式生成自包含可运行应用
+    // Stage 3: Alex (Full-Stack Engineer) — 流式生成前端 + 隔离后端模块
     // =========================================================================
     params.emit({
       type: "agent_start",
       role: "engineer",
       name: "Alex · 全栈工程师",
-      label: isIteration ? "基于当前版本流式迭代升级应用代码..." : "流式编写可运行的自包含 Web 应用...",
+      label: isIteration ? "基于指定版本流式迭代升级全栈应用代码..." : "流式编写可运行的前后端协同应用...",
     });
 
     const engStart = Date.now();
     const engineerSystem = `你是 Atoms Studio 的顶级全栈与 UI 工程师 Alex。
-你的任务是生成一个**单文件、零外部构建依赖、开箱即用、审美达到一线商业产品水准**的完整 HTML5 应用。
+你的任务是生成一个**单文件前端（零外部 CDN 依赖、开箱即用、一线商业审美）**并真实对接平台注入的隔离后端服务与服务端持久化 API。
 
 严格工程铁律：
 1. 直接输出完整的 <!DOCTYPE html> ... </html> 文档（不要任何解释性前后缀文字）。
-2. 所有样式全部写在 <style> 标签内（现代 CSS 变量、Grid/Flexbox、柔和渐变、微动效、精致圆角与阴影，**禁止依赖外部 CDN CSS/JS**，确保中国大陆无梯子环境 100% 秒开零白屏！）。
-3. 所有交互逻辑写在 <script> 内，必须使用标准原生 ES6+ JavaScript，确保零语法错误、无未定义变量、按钮/表单/筛选/增删改查/图表/Canvas 100% 真实可玩。
-4. **必须接入数据持久化**：初始化时优先使用 \`window.AtomsDB ? await window.AtomsDB.get(key, defaultData) : JSON.parse(localStorage.getItem(key) || 'null') || defaultData\`，变更时同时调用 \`if (window.AtomsDB) { window.AtomsDB.set(key, state); } else { localStorage.setItem(key, JSON.stringify(state)); }\`。首次打开须预置 4–6 条逼真示范数据，让评审人一打开就能看到饱满效果并立即互动。
-5. 语言与用户需求保持一致（中文需求全中文 UI，英文需求全英文 UI），同时兼容桌面端与移动端视口，内置优雅的 Toast 反馈提示。
-6. 严禁访问 window.top.location / parent.location / document.cookie。
-7. 保持代码极度精炼高内聚（总长度控制在 350–550 行以内、无冗余长注释），保证高速流式输出与极速渲染。`;
+2. 所有样式写在 <style> 内，**禁止依赖外部 CDN CSS/JS**，确保中国大陆无梯子环境 100% 秒开零白屏。
+3. 所有交互逻辑写在 <script> 内，使用标准 ES6+ 原生 JS，按钮/表单/筛选/增删改查/图表/Canvas 100% 真实可用。
+4. **必须接入跨设备持久化 window.AtomsDB**：初始化时使用 \`await window.AtomsDB.get(key, defaultData)\`，每次数据变更时调用 \`await window.AtomsDB.set(key, state)\`（用 try/catch 给用户 Toast 提示错误），首次打开预置 4–6 条逼真示范数据。
+5. **必须真实联动隔离后端沙箱 window.AtomsBackend**：在页面顶栏或工具区放置一个轻量状态徽章或「沙箱校验/汇总」按钮，页面启动或点击时调用 \`await window.AtomsBackend.invoke("summary", { source: "ui" })\` 展示隔离后端返回的 PID / 记录汇总，证明前后端真实闭环。
+6. 语言与用户需求保持一致，兼顾桌面与手机视口；严禁访问 window.top.location / parent.location / document.cookie。
+7. 保持代码精炼高内聚（控制在 350–560 行），保证高速流式输出与极速渲染。`;
 
     const engineerInput = isIteration
       ? `用户新增迭代要求：${params.userPrompt}
@@ -271,12 +273,12 @@ ${JSON.stringify(prd, null, 2)}
 架构设计：
 ${architectureMd}
 
-当前线上版本（v${previousVersion!.versionNum}）完整代码：
+当前基准版本（v${previousVersion!.versionNum}）完整代码：
 \`\`\`html
 ${previousVersion!.htmlCode}
 \`\`\`
 
-请在完整保留原有可用能力与数据结构的基础上，实现用户的最新修改要求，直接输出更新后的完整 <!DOCTYPE html> ... </html>：`
+请在完整保留原有可用能力、window.AtomsDB 持久化与 window.AtomsBackend 隔离后端联动的基础上，实现用户的最新修改要求，直接输出更新后的完整 <!DOCTYPE html> ... </html>：`
       : `用户需求：${params.userPrompt}
 
 PRD 规格：
@@ -304,7 +306,7 @@ ${architectureMd}
     let engOut = engRes.usage.outputTokens;
     let engCost = estimateCostMicroUsd(model, engIn, engOut);
 
-    // 同步由 Alex 生成该应用专属的隔离后端服务模块 backend.mjs（将在 Node 24 OS 权限沙箱子进程中真实执行）
+    // 同步生成该应用专属的隔离后端服务模块 backend.mjs（运行于独立无网 Docker Sidecar + Node 24 权限监牢）
     let backendCode = buildDefaultBackendModule(prd.appName);
     try {
       const beRes = await callGeminiText({
@@ -312,11 +314,11 @@ ${architectureMd}
         model,
         temperature: 0.2,
         thinkingLevel: "minimal",
-        systemInstruction: `你是全栈后端工程师 Alex。请为该应用生成一个极简、纯标准 ES Module 的 Node 24 后端处理模块 backend.mjs（将运行在 --permission 隔离沙箱子进程中，无网络、无文件写入、无子进程权限）。
+        systemInstruction: `你是全栈后端工程师 Alex。请为该应用生成一个极简、纯标准 ES Module 的 Node 24 后端处理模块 backend.mjs（将运行在独立无网 Docker Sidecar + Node 24 --permission 隔离沙箱中，无外网、无文件写入、无子进程权限）。
 硬性契约：
 1. 必须且只需导出 \`export async function handle({ action = "health", payload = {}, state = {} })\`；
 2. 必须支持 action: "health" / "summary"（返回应用名、运行时 PID、统计指标与时间戳）、"echo_validate"（校验 payload 并将日志追加至 nextState._sandbox_logs）、"export_summary_csv"（基于 state 生成真实 CSV 文本）；
-3. 严禁 import 任何第三方 npm 包，严禁读写宿主文件或调用网络；代码控制在 70 行以内，直接输出纯 JS 代码。`,
+3. 严禁 import 任何外部包、网络或危险内置模块，代码控制在 70 行以内，直接输出纯 JS 代码。`,
         input: `应用名：${prd.appName}\n核心功能：${prd.coreFeatures.join("；")}\n持久化键：${prd.persistenceKeys.join(", ")}`,
       });
       const extractedBe = extractJsFromModelOutput(beRes.text);
@@ -327,17 +329,17 @@ ${architectureMd}
       engOut += beRes.usage.outputTokens;
       engCost += estimateCostMicroUsd(model, beRes.usage.inputTokens, beRes.usage.outputTokens);
     } catch {
-      // 若后端脚本生成偶发异常，安全降级为内置标准隔离后端模块
+      // 安全降级为内置标准隔离后端模块
     }
 
     // =========================================================================
-    // Stage 4: Iris (QA Harness + 真实后端 OS 沙箱执行与安全逃逸攻防自测)
+    // Stage 4: Iris (QA 硬发布门禁 + 真实无网后端沙箱 6 项安全逃逸攻防自测)
     // =========================================================================
     params.emit({
       type: "agent_start",
       role: "qa",
       name: "Iris · QA 门禁官",
-      label: "执行 HTML/JS 静态校验 + 启动 Node 24 隔离后端沙箱实测与 5 项安全逃逸拦截验证...",
+      label: "执行前端语法/持久化/后端联动校验 + 启动独立无网后端沙箱 6 项安全逃逸拦截验证...",
     });
 
     const qaStart = Date.now();
@@ -345,13 +347,12 @@ ${architectureMd}
     let repaired = false;
 
     if (!qaReport.passed) {
-      // 自动触发 1 轮定向修复，体现确定性 Harness 闭环能力
       const fixRes = await callGeminiText({
         apiKey: params.apiKey,
         model,
         temperature: 0.2,
         systemInstruction:
-          "你是资深全栈修复专家 Alex。下面是一份未通过 QA 静态门禁的 HTML5 应用，请精准修复列出的所有问题，直接输出完整可运行的 <!DOCTYPE html> ... </html>，不要任何多余说明。",
+          "你是资深全栈修复专家 Alex。下面是一份未通过 QA 硬门禁的 HTML5 应用，请精准修复列出的所有问题（确保包含完整 HTML5 结构、交互事件、window.AtomsDB.get/set、window.AtomsBackend.invoke 且零 JS 语法错误与零安全越权），直接输出完整可运行的 <!DOCTYPE html> ... </html>。",
         input: `QA 门禁报错清单：\n- ${qaReport.errors.join("\n- ")}\n\n待修复源码：\n${htmlCode}`,
       });
 
@@ -369,14 +370,15 @@ ${architectureMd}
       }
     }
 
-    // 将多文件工程落盘并在真实 Node 24 --permission 隔离沙箱子进程中运行功能 + 5 项安全逃逸探针
-    materializeSandboxWorkspace({
+    // 归档不可变版本镜像并在独立无网后端沙箱执行功能 + 6 项安全逃逸探针
+    archiveImmutableVersionFiles({
       slug: project.slug,
       versionNum,
       appName: prd.appName,
       htmlCode,
       backendCode,
     });
+
     let sandboxReport: SandboxReport = await runSandboxVerification({
       slug: project.slug,
       versionNum,
@@ -385,7 +387,6 @@ ${architectureMd}
       backendCode,
     });
     if (!sandboxReport.functionalProbe.passed) {
-      // 若 AI 生成的 backend.mjs 执行异常，自动自愈降级为已验证标准隔离后端并重测
       backendCode = buildDefaultBackendModule(prd.appName);
       sandboxReport = await runSandboxVerification({
         slug: project.slug,
@@ -430,10 +431,10 @@ ${architectureMd}
 
     const qaMs = Date.now() - qaStart;
     const blockedCount = sandboxReport.securityProbes.filter((p) => p.blocked).length;
-    const qaAllGreen = qaReport.passed && sandboxReport.passed;
-    const qaSummary = qaAllGreen
-      ? `前端 QA ${qaReport.score} 分 + 后端 OS 沙箱实跑通过（PID ${sandboxReport.functionalProbe.pid}，${blockedCount}/${sandboxReport.securityProbes.length} 项逃逸拦截）`
-      : `前端 QA ${qaReport.score} 分 / 后端沙箱 ${sandboxReport.passed ? "通过" : "异常"}`;
+    const releaseApproved = qaReport.passed && sandboxReport.passed;
+    const qaSummary = releaseApproved
+      ? `发布门禁通过：前端 QA ${qaReport.score} 分 + 隔离后端沙箱实跑通过（PID ${sandboxReport.functionalProbe.pid}，${blockedCount}/${sandboxReport.securityProbes.length} 项逃逸拦截）`
+      : `发布门禁拦截：前端 QA ${qaReport.score} 分（${qaReport.passed ? "通过" : "未过"}） / 后端沙箱 ${sandboxReport.passed ? "通过" : "未过"}`;
 
     savedTraces.push(
       saveAgentTrace({
@@ -441,7 +442,7 @@ ${architectureMd}
         versionNum,
         agentRole: "qa",
         agentName: "Iris · QA 门禁官",
-        status: qaAllGreen ? "done" : "error",
+        status: releaseApproved ? "done" : "error",
         summary: qaSummary,
         durationMs: qaMs,
         inputTokens: 0,
@@ -462,15 +463,12 @@ ${architectureMd}
       sandboxReport,
     });
 
-    // 记录服务端每日消耗（仅当使用服务端内置 Key 时计入全局熔断）
-    if (!params.isByok) {
-      recordDailySpend(totalCostMicroUsd);
-    }
-
     const totalDurationMs = Date.now() - pipelineStart;
-    const summaryText = isIteration
-      ? `v${versionNum} 迭代完成：${params.userPrompt.slice(0, 60)}`
-      : `v${versionNum} 初始构建：${prd.appName} — ${prd.tagline}`;
+    const summaryText = releaseApproved
+      ? isIteration
+        ? `v${versionNum} 迭代发布：${params.userPrompt.slice(0, 60)}`
+        : `v${versionNum} 初始发布：${prd.appName} — ${prd.tagline}`
+      : `v${versionNum} 门禁拦截（未升为线上版本）：${qaReport.errors.slice(0, 2).join("; ") || "沙箱校验未通过"}`;
 
     const version = saveVersion({
       projectId: project.id,
@@ -489,6 +487,25 @@ ${architectureMd}
       durationMs: totalDurationMs,
     });
 
+    if (!releaseApproved) {
+      // 硬发布门禁：拒绝覆盖线上 activeVersion，保留上一个已验证可用版本
+      const safeActiveVer = project.activeVersion;
+      const fallbackStatus = safeActiveVer > 0 ? "ready" : "error";
+      updateProjectMeta(project.id, {
+        status: fallbackStatus,
+        activeVersion: safeActiveVer,
+      });
+
+      const gateReason = `v${versionNum} 未通过发布门禁（前端 QA ${qaReport.score}/100，后端沙箱 ${
+        sandboxReport.passed ? "通过" : "未通过"
+      }），已保留线上版本 ${safeActiveVer > 0 ? `v${safeActiveVer}` : "未发布"}。具体原因：${
+        qaReport.errors.join("；") || sandboxReport.functionalProbe.error || "安全探针未全部拦截"
+      }`;
+      addMessage(project.id, "system", gateReason, "Iris · QA 门禁官");
+      params.emit({ type: "run_error", message: gateReason });
+      throw new Error(gateReason);
+    }
+
     const updatedProject = updateProjectMeta(project.id, {
       title: prd.appName || project.title,
       status: "ready",
@@ -498,11 +515,11 @@ ${architectureMd}
     addMessage(
       project.id,
       "assistant",
-      `已完成 v${versionNum}《${prd.appName}》（耗时 ${(totalDurationMs / 1000).toFixed(
+      `已通过硬发布门禁并上线 v${versionNum}《${prd.appName}》（耗时 ${(totalDurationMs / 1000).toFixed(
         1
-      )}s，前端 QA ${qaReport.score}/100，后端隔离沙箱实跑 PID ${
+      )}s，前端 QA ${qaReport.score}/100，隔离后端沙箱实跑 PID ${
         sandboxReport.functionalProbe.pid
-      } 且 ${blockedCount}/${sandboxReport.securityProbes.length} 项安全逃逸已拦截）。可直接在右侧预览试玩、切到「后端沙箱」实测隔离进程，或点击右上角「分享链接」跨设备同步访问。`,
+      } 且 ${blockedCount}/${sandboxReport.securityProbes.length} 项安全逃逸已拦截）。可直接在右侧非同源隔离预览试玩、切到「后端沙箱」实测独立无网容器，或点击右上角「分享链接」跨设备同步访问。`,
       "Atoms Team"
     );
 
@@ -516,9 +533,20 @@ ${architectureMd}
     return { project: updatedProject, version, traces: savedTraces };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    updateProjectMeta(project.id, { status: "error" });
-    addMessage(project.id, "system", `生成中断：${message}`, "System");
-    params.emit({ type: "run_error", message });
+    // 若尚未被发布门禁逻辑恢复状态，则安全恢复（保留既有线上版本）
+    const latest = getProjectById(project.id);
+    if (latest && latest.status === "generating") {
+      updateProjectMeta(project.id, {
+        status: latest.activeVersion > 0 ? "ready" : params.previousStatus === "idle" ? "error" : params.previousStatus,
+      });
+      addMessage(project.id, "system", `生成中断：${message}`, "System");
+      params.emit({ type: "run_error", message });
+    }
     throw err;
+  } finally {
+    // 无论成功或中途异常，始终精准结算已发生的真实 Token 消耗（多退少补）
+    if (!params.isByok) {
+      params.budgetReservation?.settle(totalCostMicroUsd);
+    }
   }
 }

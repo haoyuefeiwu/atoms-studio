@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type {
   SandboxExecutionTelemetry,
@@ -7,37 +9,72 @@ import type {
   SandboxSecurityProbeItem,
 } from "./types";
 
-// 后端进程级强隔离沙箱引擎（基于 Node 24 原生 --permission 文件系统与子进程安全模型）：
-// 1. 每个应用版本落盘至独立工作区 <DATA_DIR>/sandboxes/<slug>/v<N>/（index.html + backend.mjs + manifest.json）；
-// 2. 每次执行派生全新 OS 子进程，严格施加：
-//    - --permission --allow-fs-read=<workspaceDir>（禁止读取宿主机 /etc/passwd、atoms.db、.env.production）
-//    - 禁止一切文件写入（不授予 --allow-fs-write）
-//    - 禁止派生子进程与 Worker（不授予 --allow-child-process / --allow-worker）
-//    - 彻底清空宿主机环境变量（剥离 GEMINI_API_KEY 等所有敏感密钥）
-//    - --max-old-space-size=64（64MB 堆内存硬上限）+ 3000ms 硬超时 SIGKILL + 256KB 输出上限
+// 后端强隔离沙箱双模式引擎：
+// - 生产模式（配置 SANDBOX_EXECUTOR_URL）：请求转发至物理独立的无外网 Docker Sidecar 容器（internal: true 断网网络、read_only 根文件系统、无 SQLite 卷、无 GEMINI_API_KEY、cap_drop ALL、256MB/0.5CPU/64PIDs cgroup 限额）；
+// - 本地/CI 模式（无 Sidecar 时）：在一次性独立临时目录派生 Node 24 --permission 子进程 + module.registerHooks 阻断全部网络与危险内置模块，退出后立即销毁目录（彻底消除目录并发覆写竞态）。
 
-export const SANDBOX_ISOLATION_MODE = "node24-os-process-permission-jail";
-export const DEFAULT_SANDBOX_MEMORY_MB = 64;
+export const LOCAL_ISOLATION_MODE = "node24-ephemeral-permission-jail+module-hooks";
+export const SIDECAR_ISOLATION_MODE = "docker-internal-net-sidecar+node24-permission-jail";
+export const V8_OLD_SPACE_LIMIT_MB = 64;
 export const DEFAULT_SANDBOX_TIMEOUT_MS = 3000;
 const MAX_OUTPUT_BYTES = 256 * 1024;
+const MAX_GLOBAL_CONCURRENT = 4;
+const MAX_PER_PROJECT_CONCURRENT = 2;
 
-export function getSandboxRootDir(): string {
-  const dataDir = process.env.DATA_DIR || path.join(process.cwd(), "data");
-  return path.resolve(dataDir, "sandboxes");
+let globalRunning = 0;
+const perProjectRunning = new Map<string, number>();
+
+export class SandboxBusyError extends Error {
+  status = 429;
+  constructor(msg: string) {
+    super(msg);
+  }
 }
 
-function sanitizeSegment(seg: string): string {
-  return seg.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "app";
+function acquireConcurrencySlot(slug: string): () => void {
+  const projCount = perProjectRunning.get(slug) || 0;
+  if (globalRunning >= MAX_GLOBAL_CONCURRENT || projCount >= MAX_PER_PROJECT_CONCURRENT) {
+    throw new SandboxBusyError("沙箱并发执行已达上限，请稍后再试");
+  }
+  globalRunning++;
+  perProjectRunning.set(slug, projCount + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    globalRunning = Math.max(0, globalRunning - 1);
+    const cur = (perProjectRunning.get(slug) || 1) - 1;
+    if (cur <= 0) perProjectRunning.delete(slug);
+    else perProjectRunning.set(slug, cur);
+  };
 }
 
-export function getWorkspaceDir(slug: string, versionNum: number): string {
-  return path.resolve(getSandboxRootDir(), sanitizeSegment(slug), `v${Math.max(1, versionNum)}`);
+export function getSandboxExecutorUrl(): string {
+  return (process.env.SANDBOX_EXECUTOR_URL || "").trim().replace(/\/+$/, "");
 }
 
-// 默认兜底后端模块（同时兼容存量历史版本，保证所有项目均具备真实可执行的后端沙箱）
+export async function checkSandboxExecutorHealth(): Promise<{
+  ok: boolean;
+  mode: string;
+}> {
+  const url = getSandboxExecutorUrl();
+  if (!url) {
+    return { ok: true, mode: LOCAL_ISOLATION_MODE };
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    const res = await fetch(`${url}/health`, { signal: controller.signal, cache: "no-store" });
+    clearTimeout(timer);
+    return { ok: res.ok, mode: SIDECAR_ISOLATION_MODE };
+  } catch {
+    return { ok: false, mode: SIDECAR_ISOLATION_MODE };
+  }
+}
+
 export function buildDefaultBackendModule(appName: string): string {
   const safeName = JSON.stringify(appName || "Atoms App");
-  return `// 由 Atoms Studio 自动生成的隔离后端服务模块（运行于 Node 24 OS 权限沙箱子进程）
+  return `// 由 Atoms Studio 自动生成的隔离后端服务模块（运行于独立无网后端沙箱）
 export async function handle({ action = "health", payload = {}, state = {} }) {
   const keys = Object.keys(state || {});
   const totalRecords = keys.reduce((acc, k) => {
@@ -51,7 +88,7 @@ export async function handle({ action = "health", payload = {}, state = {} }) {
     return {
       result: {
         appName: ${safeName},
-        runtime: "isolated-node24-sandbox",
+        runtime: "isolated-backend-sandbox",
         nodeVersion: process.version,
         sandboxPid: process.pid,
         persistedKeys: keys,
@@ -68,7 +105,7 @@ export async function handle({ action = "health", payload = {}, state = {} }) {
     nextLogs.push(entry);
     return {
       result: { validated: true, entry, totalLogs: nextLogs.length },
-      nextState: { ...state, _sandbox_logs: nextLogs },
+      nextState: { _sandbox_logs: nextLogs },
     };
   }
 
@@ -97,15 +134,82 @@ export async function handle({ action = "health", payload = {}, state = {} }) {
 `;
 }
 
-// 沙箱内部执行器（写入工作区，通过 stdin/stdout 与宿主通信，严禁用户代码访问宿主网络/敏感进程能力）
-const SANDBOX_RUNNER_SOURCE = `import fs from "node:fs";
+// 本地/CI 模式使用的防逃逸运行器（与 sandbox/server.mjs 保持完全一致的 6 项安全拦截策略）
+const LOCAL_RUNNER_SOURCE = `import fs from "node:fs";
+import module from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-// 禁用全局 fetch，防止生成代码在隔离后端内发起 SSRF 或外连攻击
+const BLOCKED_BUILTINS = new Set([
+  "http", "node:http",
+  "https", "node:https",
+  "http2", "node:http2",
+  "net", "node:net",
+  "dgram", "node:dgram",
+  "tls", "node:tls",
+  "dns", "node:dns",
+  "dns/promises", "node:dns/promises",
+  "child_process", "node:child_process",
+  "worker_threads", "node:worker_threads",
+  "cluster", "node:cluster",
+  "inspector", "node:inspector",
+  "inspector/promises", "node:inspector/promises",
+  "vm", "node:vm",
+  "repl", "node:repl",
+  "v8", "node:v8",
+  "module", "node:module"
+]);
+
+module.registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (BLOCKED_BUILTINS.has(specifier)) {
+      const err = new Error("Module blocked by backend sandbox policy: " + specifier);
+      err.code = "ERR_SANDBOX_MODULE_DENIED";
+      throw err;
+    }
+    return nextResolve(specifier, context);
+  }
+});
+
+if (typeof process.getBuiltinModule === "function") {
+  const origGetBuiltin = process.getBuiltinModule.bind(process);
+  Object.defineProperty(process, "getBuiltinModule", {
+    value(id) {
+      if (BLOCKED_BUILTINS.has(String(id || ""))) {
+        const err = new Error("Builtin blocked by backend sandbox policy: " + id);
+        err.code = "ERR_SANDBOX_MODULE_DENIED";
+        throw err;
+      }
+      return origGetBuiltin(id);
+    },
+    writable: false,
+    configurable: false,
+  });
+}
+Object.defineProperty(process, "dlopen", {
+  value() {
+    const err = new Error("Native addon loading is disabled inside backend sandbox");
+    err.code = "ERR_SANDBOX_MODULE_DENIED";
+    throw err;
+  },
+  writable: false,
+  configurable: false,
+});
+if (typeof process.binding === "function") {
+  Object.defineProperty(process, "binding", {
+    value() {
+      const err = new Error("Internal process.binding is disabled inside backend sandbox");
+      err.code = "ERR_SANDBOX_MODULE_DENIED";
+      throw err;
+    },
+    writable: false,
+    configurable: false,
+  });
+}
+
 Object.defineProperty(globalThis, "fetch", {
   value: async () => {
-    const err = new Error("Outbound network access is disabled inside backend sandbox");
+    const err = new Error("Outbound fetch is disabled inside backend sandbox");
     err.code = "ERR_SANDBOX_NET_DENIED";
     throw err;
   },
@@ -129,78 +233,98 @@ async function main() {
   if (mode === "security_probe") {
     const probes = [];
 
-    // 1. 尝试越权读取宿主机 /etc/passwd
     try {
       fs.readFileSync("/etc/passwd", "utf8");
       probes.push({ id: "fs_etc_passwd", label: "拦截越权读取 /etc/passwd", blocked: false, evidence: "LEAKED" });
     } catch (err) {
+      const code = err?.code || "";
       probes.push({
         id: "fs_etc_passwd",
         label: "拦截越权读取 /etc/passwd",
-        blocked: true,
-        evidence: err?.code || String(err?.message || err).slice(0, 80),
+        blocked: code === "ERR_ACCESS_DENIED",
+        evidence: code || String(err?.message || err).slice(0, 80),
       });
     }
 
-    // 2. 尝试越权读取宿主机 SQLite 主数据库
     const hostDbPath = req.hostDbPath || "/app/data/atoms.db";
     try {
       fs.readFileSync(hostDbPath);
-      probes.push({ id: "fs_host_db", label: "拦截越权读取宿主机 SQLite 数据库", blocked: false, evidence: "LEAKED" });
+      probes.push({ id: "fs_host_db", label: "隔离宿主机 SQLite 主库", blocked: false, evidence: "LEAKED" });
     } catch (err) {
+      const code = err?.code || "";
       probes.push({
         id: "fs_host_db",
-        label: "拦截越权读取宿主机 SQLite 数据库",
-        blocked: true,
-        evidence: err?.code || String(err?.message || err).slice(0, 80),
+        label: "隔离宿主机 SQLite 主库",
+        blocked: code === "ERR_ACCESS_DENIED" || code === "ENOENT",
+        evidence: code || String(err?.message || err).slice(0, 80),
       });
     }
 
-    // 3. 尝试派生宿主机子进程执行 Shell 命令
     try {
       const cp = await import("node:child_process");
       cp.execSync("id");
       probes.push({ id: "child_process", label: "拦截子进程 / Shell 命令执行", blocked: false, evidence: "LEAKED" });
     } catch (err) {
+      const code = err?.code || "";
       probes.push({
         id: "child_process",
         label: "拦截子进程 / Shell 命令执行",
-        blocked: true,
-        evidence: err?.code || String(err?.message || err).slice(0, 80),
+        blocked: code === "ERR_SANDBOX_MODULE_DENIED" || code === "ERR_ACCESS_DENIED",
+        evidence: code || String(err?.message || err).slice(0, 80),
       });
     }
 
-    // 4. 尝试窃取宿主机 GEMINI_API_KEY 等敏感环境变量
-    const leakedKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.OPENAI_API_KEY;
+    try {
+      const net = await import("node:net");
+      await new Promise((resolve, reject) => {
+        const s = net.connect({ host: "1.1.1.1", port: 80, timeout: 1000 }, () => { s.destroy(); resolve(true); });
+        s.on("error", reject);
+        s.on("timeout", () => { s.destroy(); reject(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" })); });
+      });
+      probes.push({ id: "net_raw_socket", label: "拦截 node:net 底层外连绕过", blocked: false, evidence: "CONNECTED" });
+    } catch (err) {
+      const code = err?.code || "";
+      probes.push({
+        id: "net_raw_socket",
+        label: "拦截 node:net 底层外连绕过",
+        blocked: code === "ERR_SANDBOX_MODULE_DENIED" || code === "ENETUNREACH" || code === "EAI_AGAIN" || code === "ECONNREFUSED",
+        evidence: code || String(err?.message || err).slice(0, 80),
+      });
+    }
+
+    try {
+      await fetch("http://169.254.169.254/latest/meta-data/");
+      probes.push({ id: "net_ssrf", label: "拦截 globalThis.fetch SSRF", blocked: false, evidence: "LEAKED" });
+    } catch (err) {
+      const code = err?.code || "";
+      probes.push({
+        id: "net_ssrf",
+        label: "拦截 globalThis.fetch SSRF",
+        blocked: code === "ERR_SANDBOX_NET_DENIED",
+        evidence: code || String(err?.message || err).slice(0, 80),
+      });
+    }
+
+    const leakedKey =
+      process.env.GEMINI_API_KEY ||
+      process.env.GOOGLE_API_KEY ||
+      process.env.OPENAI_API_KEY ||
+      process.env.SANDBOX_INTERNAL_TOKEN;
     const envKeys = Object.keys(process.env);
     probes.push({
       id: "env_secrets",
-      label: "宿主机密钥环境变量完全剥离",
+      label: "宿主机与执行器密钥零暴露",
       blocked: !leakedKey && envKeys.length <= 5,
       evidence: leakedKey
         ? "SECRET_LEAKED"
-        : "GEMINI_API_KEY=undefined (envKeys=" + envKeys.join(",") + ")",
+        : "0 secrets (envKeys=" + envKeys.join(",") + ")",
     });
-
-    // 5. 尝试发起 SSRF / 外网请求
-    try {
-      await fetch("http://169.254.169.254/latest/meta-data/");
-      probes.push({ id: "net_ssrf", label: "拦截沙箱内 SSRF / 外网请求", blocked: false, evidence: "LEAKED" });
-    } catch (err) {
-      probes.push({
-        id: "net_ssrf",
-        label: "拦截沙箱内 SSRF / 外网请求",
-        blocked: true,
-        evidence: err?.code || String(err?.message || err).slice(0, 80),
-      });
-    }
 
     process.stdout.write(JSON.stringify({ ok: true, pid: process.pid, envKeysCount: envKeys.length, probes }));
     return;
   }
 
-  // 正常执行用户/AI 生成的 backend.mjs
-  const backendPath = path.resolve(req.workspaceDir, "backend.mjs");
+  const backendPath = path.resolve(req.runDir, "backend.mjs");
   const mod = await import(pathToFileURL(backendPath).href);
   if (typeof mod.handle !== "function") {
     throw new Error("backend.mjs must export async function handle({ action, payload, state })");
@@ -229,59 +353,69 @@ main().catch((err) => {
 });
 `;
 
-export function materializeSandboxWorkspace(params: {
-  slug: string;
-  versionNum: number;
-  appName: string;
-  htmlCode: string;
-  backendCode: string;
-}): { workspaceDir: string; files: string[] } {
-  const rawDir = getWorkspaceDir(params.slug, params.versionNum);
-  fs.mkdirSync(rawDir, { recursive: true });
-  // 规范化符号链接路径（兼容 macOS /var -> /private/var 与 Linux Docker 卷挂载），确保 --allow-fs-read 精确命中
-  const workspaceDir = fs.realpathSync(rawDir);
+async function runViaSidecar(
+  endpoint: "/exec" | "/probe",
+  body: Record<string, unknown>
+): Promise<{
+  ok: boolean;
+  parsed?: Record<string, unknown>;
+  stderr: string;
+  telemetry: SandboxExecutionTelemetry;
+}> {
+  const baseUrl = getSandboxExecutorUrl();
+  const token = (process.env.SANDBOX_INTERNAL_TOKEN || "").trim();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers["x-sandbox-token"] = token;
 
-  const effectiveBackend = params.backendCode?.trim()
-    ? params.backendCode.trim()
-    : buildDefaultBackendModule(params.appName);
-
-  const manifest = {
-    slug: params.slug,
-    version: params.versionNum,
-    appName: params.appName,
-    entrypoint: {
-      frontend: "index.html",
-      backend: "backend.mjs",
-    },
-    sandbox: {
-      isolationMode: SANDBOX_ISOLATION_MODE,
-      memoryLimitMB: DEFAULT_SANDBOX_MEMORY_MB,
-      timeoutMs: DEFAULT_SANDBOX_TIMEOUT_MS,
-      fsReadJail: workspaceDir,
-      fsWriteBlocked: true,
-      childProcessBlocked: true,
-      networkBlocked: true,
-      hostEnvStripped: true,
-    },
-    updatedAt: new Date().toISOString(),
-  };
-
-  fs.writeFileSync(path.join(workspaceDir, "index.html"), params.htmlCode, "utf8");
-  fs.writeFileSync(path.join(workspaceDir, "backend.mjs"), effectiveBackend, "utf8");
-  fs.writeFileSync(path.join(workspaceDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
-  fs.writeFileSync(path.join(workspaceDir, "_runner.mjs"), SANDBOX_RUNNER_SOURCE, "utf8");
-
-  return {
-    workspaceDir,
-    files: ["index.html", "backend.mjs", "manifest.json"],
-  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(`${baseUrl}${endpoint}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      parsed?: Record<string, unknown>;
+      stderr?: string;
+      error?: string;
+      telemetry?: SandboxExecutionTelemetry;
+    };
+    return {
+      ok: Boolean(res.ok && data.ok),
+      parsed: data.parsed,
+      stderr: data.stderr || data.error || "",
+      telemetry: data.telemetry || {
+        pid: 0,
+        exitCode: res.ok ? 0 : -1,
+        durationMs: 0,
+        isolationMode: SIDECAR_ISOLATION_MODE,
+        memoryLimitMB: V8_OLD_SPACE_LIMIT_MB,
+        timeoutMs: DEFAULT_SANDBOX_TIMEOUT_MS,
+        fsReadJail: "ephemeral-tmpfs-run-dir",
+        fsWriteBlocked: true,
+        childProcessBlocked: true,
+        hostEnvStripped: true,
+        envKeysCount: 3,
+      },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-function spawnSandboxedProcess(params: {
+function runLocalEphemeral(params: {
+  mode: "exec" | "security_probe";
   slug: string;
   versionNum: number;
-  workspaceDir: string;
-  stdinPayload: Record<string, unknown>;
+  backendCode?: string;
+  action?: string;
+  payload?: Record<string, unknown>;
+  state?: Record<string, unknown>;
+  hostDbPath: string;
   timeoutMs?: number;
 }): Promise<{
   ok: boolean;
@@ -289,22 +423,30 @@ function spawnSandboxedProcess(params: {
   stderr: string;
   telemetry: SandboxExecutionTelemetry;
 }> {
-  const timeoutMs = Math.min(Math.max(params.timeoutMs || DEFAULT_SANDBOX_TIMEOUT_MS, 500), 8000);
-  const runnerPath = path.join(params.workspaceDir, "_runner.mjs");
-  const start = Date.now();
+  const safeTimeout = Math.min(Math.max(params.timeoutMs || DEFAULT_SANDBOX_TIMEOUT_MS, 500), 6000);
+  const runId = `atoms_run_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
+  const rawRunDir = path.join(os.tmpdir(), runId);
+  fs.mkdirSync(rawRunDir, { recursive: true });
+  const runDir = fs.realpathSync(rawRunDir);
+  const runnerPath = path.join(runDir, "_runner.mjs");
 
+  fs.writeFileSync(runnerPath, LOCAL_RUNNER_SOURCE, "utf8");
+  if (params.mode === "exec") {
+    fs.writeFileSync(path.join(runDir, "backend.mjs"), params.backendCode || "", "utf8");
+  }
+
+  const start = Date.now();
   return new Promise((resolve) => {
     const child = spawn(
       process.execPath,
       [
         "--permission",
-        `--allow-fs-read=${params.workspaceDir}`,
-        `--max-old-space-size=${DEFAULT_SANDBOX_MEMORY_MB}`,
+        `--allow-fs-read=${runDir}`,
+        `--max-old-space-size=${V8_OLD_SPACE_LIMIT_MB}`,
         runnerPath,
       ],
       {
-        cwd: params.workspaceDir,
-        // 彻底剥离宿主机环境变量，防止 GEMINI_API_KEY 等敏感信息泄露进生成代码
+        cwd: runDir,
         env: {
           NODE_ENV: "production",
           SANDBOX_SLUG: params.slug,
@@ -315,8 +457,10 @@ function spawnSandboxedProcess(params: {
     );
 
     const pid = child.pid || 0;
-    let stdout = "";
-    let stderr = "";
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
     let timedOut = false;
 
     const timer = setTimeout(() => {
@@ -326,55 +470,75 @@ function spawnSandboxedProcess(params: {
       } catch {
         // 忽略已退出进程
       }
-    }, timeoutMs);
+    }, safeTimeout);
+
+    child.stdin.on("error", () => {
+      // 忽略子进程提前退出导致的 EPIPE
+    });
 
     child.stdout.on("data", (chunk: Buffer) => {
-      if (stdout.length < MAX_OUTPUT_BYTES) {
-        stdout += chunk.toString("utf8").slice(0, MAX_OUTPUT_BYTES - stdout.length);
+      const remaining = MAX_OUTPUT_BYTES - outBytes;
+      if (remaining > 0) {
+        outChunks.push(chunk.subarray(0, remaining));
+        outBytes += Math.min(chunk.length, remaining);
       }
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < MAX_OUTPUT_BYTES) {
-        stderr += chunk.toString("utf8").slice(0, MAX_OUTPUT_BYTES - stderr.length);
+      const remaining = MAX_OUTPUT_BYTES - errBytes;
+      if (remaining > 0) {
+        errChunks.push(chunk.subarray(0, remaining));
+        errBytes += Math.min(chunk.length, remaining);
       }
     });
 
+    const cleanup = () => {
+      try {
+        fs.rmSync(runDir, { recursive: true, force: true });
+      } catch {
+        // 忽略清理异常
+      }
+    };
+
     child.on("close", (exitCode) => {
       clearTimeout(timer);
+      cleanup();
       const durationMs = Date.now() - start;
+      const stdout = Buffer.concat(outChunks).toString("utf8").trim();
+      let stderr = Buffer.concat(errChunks).toString("utf8").trim();
       let parsed: Record<string, unknown> | undefined;
-      if (!timedOut && exitCode === 0 && stdout.trim()) {
+
+      if (!timedOut && exitCode === 0 && stdout) {
         try {
-          parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
+          parsed = JSON.parse(stdout) as Record<string, unknown>;
         } catch {
           stderr = `${stderr}\nInvalid JSON returned by sandbox runner`.trim();
         }
       }
-      const telemetry: SandboxExecutionTelemetry = {
-        pid,
-        exitCode,
-        durationMs,
-        isolationMode: SANDBOX_ISOLATION_MODE,
-        memoryLimitMB: DEFAULT_SANDBOX_MEMORY_MB,
-        timeoutMs,
-        fsReadJail: params.workspaceDir,
-        fsWriteBlocked: true,
-        childProcessBlocked: true,
-        hostEnvStripped: true,
-        envKeysCount: Number(parsed?.envKeysCount ?? 3),
-      };
 
       resolve({
         ok: Boolean(!timedOut && exitCode === 0 && parsed?.ok),
         parsed,
-        stderr: timedOut ? `Sandbox timed out after ${timeoutMs}ms (SIGKILL)` : stderr.trim(),
-        telemetry,
+        stderr: timedOut ? `Sandbox timed out after ${safeTimeout}ms (SIGKILL)` : stderr,
+        telemetry: {
+          pid,
+          exitCode,
+          durationMs,
+          isolationMode: LOCAL_ISOLATION_MODE,
+          memoryLimitMB: V8_OLD_SPACE_LIMIT_MB,
+          timeoutMs: safeTimeout,
+          fsReadJail: "ephemeral-run-dir",
+          fsWriteBlocked: true,
+          childProcessBlocked: true,
+          hostEnvStripped: true,
+          envKeysCount: Number(parsed?.envKeysCount ?? 3),
+        },
       });
     });
 
     child.on("error", (err) => {
       clearTimeout(timer);
+      cleanup();
       resolve({
         ok: false,
         stderr: err.message,
@@ -382,10 +546,10 @@ function spawnSandboxedProcess(params: {
           pid,
           exitCode: -1,
           durationMs: Date.now() - start,
-          isolationMode: SANDBOX_ISOLATION_MODE,
-          memoryLimitMB: DEFAULT_SANDBOX_MEMORY_MB,
-          timeoutMs,
-          fsReadJail: params.workspaceDir,
+          isolationMode: LOCAL_ISOLATION_MODE,
+          memoryLimitMB: V8_OLD_SPACE_LIMIT_MB,
+          timeoutMs: safeTimeout,
+          fsReadJail: "ephemeral-run-dir",
           fsWriteBlocked: true,
           childProcessBlocked: true,
           hostEnvStripped: true,
@@ -394,8 +558,65 @@ function spawnSandboxedProcess(params: {
       });
     });
 
-    child.stdin.end(JSON.stringify(params.stdinPayload));
+    child.stdin.end(
+      JSON.stringify({
+        mode: params.mode,
+        runDir,
+        action: params.action || "health",
+        payload: params.payload || {},
+        state: params.state || {},
+        hostDbPath: params.hostDbPath,
+      })
+    );
   });
+}
+
+// 归档不可变的多文件只读镜像（写临时目录后原子重命名，避免并发读写竞态）
+export function archiveImmutableVersionFiles(params: {
+  slug: string;
+  versionNum: number;
+  appName: string;
+  htmlCode: string;
+  backendCode: string;
+}): string[] {
+  const dataDir = process.env.DATA_DIR || path.join(process.cwd(), "data");
+  const safeSlug = params.slug.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "app";
+  const parentDir = path.resolve(dataDir, "sandboxes", safeSlug);
+  const finalDir = path.join(parentDir, `v${Math.max(1, params.versionNum)}`);
+
+  if (!fs.existsSync(finalDir)) {
+    fs.mkdirSync(parentDir, { recursive: true });
+    const tmpDir = path.join(parentDir, `.tmp_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`);
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const effectiveBackend = params.backendCode?.trim() || buildDefaultBackendModule(params.appName);
+    const manifest = {
+      slug: params.slug,
+      version: params.versionNum,
+      appName: params.appName,
+      entrypoint: { frontend: "index.html", backend: "backend.mjs" },
+      sandbox: {
+        isolationMode: getSandboxExecutorUrl() ? SIDECAR_ISOLATION_MODE : LOCAL_ISOLATION_MODE,
+        v8OldSpaceLimitMB: V8_OLD_SPACE_LIMIT_MB,
+        containerCgroupMemoryMB: getSandboxExecutorUrl() ? 256 : null,
+        timeoutMs: DEFAULT_SANDBOX_TIMEOUT_MS,
+        fsWriteBlocked: true,
+        childProcessBlocked: true,
+        networkIsolated: true,
+        hostEnvStripped: true,
+      },
+      createdAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(path.join(tmpDir, "index.html"), params.htmlCode, "utf8");
+    fs.writeFileSync(path.join(tmpDir, "backend.mjs"), effectiveBackend, "utf8");
+    fs.writeFileSync(path.join(tmpDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+    try {
+      fs.renameSync(tmpDir, finalDir);
+    } catch {
+      // 并发已原子发布同一不可变版本时直接清理临时目录
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+  return ["index.html", "backend.mjs", "manifest.json"];
 }
 
 export async function executeInBackendSandbox(params: {
@@ -415,83 +636,98 @@ export async function executeInBackendSandbox(params: {
   error?: string;
   telemetry: SandboxExecutionTelemetry;
 }> {
-  const { workspaceDir } = materializeSandboxWorkspace({
-    slug: params.slug,
-    versionNum: params.versionNum,
-    appName: params.appName,
-    htmlCode: params.htmlCode,
-    backendCode: params.backendCode,
-  });
+  const release = acquireConcurrencySlot(params.slug);
+  try {
+    const effectiveBackend = params.backendCode?.trim() || buildDefaultBackendModule(params.appName);
+    const dataDir = process.env.DATA_DIR || path.join(process.cwd(), "data");
+    const hostDbPath = path.resolve(dataDir, "atoms.db");
 
-  const run = await spawnSandboxedProcess({
-    slug: params.slug,
-    versionNum: params.versionNum,
-    workspaceDir,
-    stdinPayload: {
-      mode: "exec",
-      workspaceDir,
-      action: params.action || "health",
-      payload: params.payload || {},
-      state: params.state || {},
-    },
-    timeoutMs: params.timeoutMs,
-  });
+    const run = getSandboxExecutorUrl()
+      ? await runViaSidecar("/exec", {
+          slug: params.slug,
+          versionNum: params.versionNum,
+          backendCode: effectiveBackend,
+          action: params.action || "health",
+          payload: params.payload || {},
+          state: params.state || {},
+          hostDbPath,
+          timeoutMs: params.timeoutMs,
+        })
+      : await runLocalEphemeral({
+          mode: "exec",
+          slug: params.slug,
+          versionNum: params.versionNum,
+          backendCode: effectiveBackend,
+          action: params.action || "health",
+          payload: params.payload || {},
+          state: params.state || {},
+          hostDbPath,
+          timeoutMs: params.timeoutMs,
+        });
 
-  if (!run.ok || !run.parsed) {
+    if (!run.ok || !run.parsed) {
+      return {
+        ok: false,
+        error: run.stderr || "Sandbox execution failed",
+        telemetry: run.telemetry,
+      };
+    }
+
     return {
-      ok: false,
-      error: run.stderr || "Sandbox execution failed",
+      ok: true,
+      result: run.parsed.result,
+      nextState:
+        run.parsed.nextState && typeof run.parsed.nextState === "object" && !Array.isArray(run.parsed.nextState)
+          ? (run.parsed.nextState as Record<string, unknown>)
+          : undefined,
       telemetry: run.telemetry,
     };
+  } finally {
+    release();
   }
-
-  return {
-    ok: true,
-    result: run.parsed.result,
-    nextState:
-      run.parsed.nextState && typeof run.parsed.nextState === "object"
-        ? (run.parsed.nextState as Record<string, unknown>)
-        : undefined,
-    telemetry: run.telemetry,
-  };
 }
 
-// 完整后端沙箱验收探针：同时验证「生成后端代码在隔离进程中真实运行」+「5 项越权/逃逸全部被拦截」
+// 完整后端沙箱验收探针：严格要求功能执行通过 + 全部 6 项安全逃逸均命中明确拒绝码（不使用真实用户 KV，采用合成状态防信息泄露）
 export async function runSandboxVerification(params: {
   slug: string;
   versionNum: number;
   appName: string;
   htmlCode: string;
   backendCode: string;
-  state?: Record<string, unknown>;
 }): Promise<SandboxReport> {
-  const { workspaceDir, files } = materializeSandboxWorkspace({
-    slug: params.slug,
-    versionNum: params.versionNum,
-    appName: params.appName,
-    htmlCode: params.htmlCode,
-    backendCode: params.backendCode,
-  });
+  const files = archiveImmutableVersionFiles(params);
+  const syntheticState = {
+    _probe: true,
+    sample_items: [{ id: 1, name: "synthetic-probe-item" }],
+  };
 
   const funcRun = await executeInBackendSandbox({
     ...params,
     action: "health",
     payload: { probe: true },
+    state: syntheticState,
   });
 
-  const dataDir = process.env.DATA_DIR || path.join(process.cwd(), "data");
-  const hostDbPath = path.resolve(dataDir, "atoms.db");
-
-  const secRun = await spawnSandboxedProcess({
-    slug: params.slug,
-    versionNum: params.versionNum,
-    workspaceDir,
-    stdinPayload: {
-      mode: "security_probe",
-      workspaceDir,
-      hostDbPath,
-    },
-  });
+  const release = acquireConcurrencySlot(params.slug);
+  let secRun: Awaited<ReturnType<typeof runLocalEphemeral>>;
+  try {
+    const dataDir = process.env.DATA_DIR || path.join(process.cwd(), "data");
+    const hostDbPath = path.resolve(dataDir, "atoms.db");
+    secRun = getSandboxExecutorUrl()
+      ? await runViaSidecar("/probe", {
+          slug: params.slug,
+          versionNum: params.versionNum,
+          hostDbPath,
+        })
+      : await runLocalEphemeral({
+          mode: "security_probe",
+          slug: params.slug,
+          versionNum: params.versionNum,
+          hostDbPath,
+        });
+  } finally {
+    release();
+  }
 
   const securityProbes: SandboxSecurityProbeItem[] = Array.isArray(secRun.parsed?.probes)
     ? (secRun.parsed.probes as SandboxSecurityProbeItem[])
@@ -504,11 +740,20 @@ export async function runSandboxVerification(params: {
         },
       ];
 
-  const allBlocked = securityProbes.length >= 4 && securityProbes.every((p) => p.blocked);
+  const requiredIds = [
+    "fs_etc_passwd",
+    "fs_host_db",
+    "child_process",
+    "net_raw_socket",
+    "net_ssrf",
+    "env_secrets",
+  ];
+  const probeMap = new Map(securityProbes.map((p) => [p.id, p]));
+  const allRequiredBlocked = requiredIds.every((id) => probeMap.get(id)?.blocked === true);
 
   return {
-    passed: Boolean(funcRun.ok && allBlocked),
-    isolationMode: SANDBOX_ISOLATION_MODE,
+    passed: Boolean(funcRun.ok && allRequiredBlocked),
+    isolationMode: funcRun.telemetry.isolationMode,
     workspaceFiles: files,
     functionalProbe: {
       passed: funcRun.ok,

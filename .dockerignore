@@ -2,10 +2,10 @@ node_modules
 .next
 data
 .git
-.env
-.env.local
-.env.production
+.env*
+!.env.example
 *.db
 *.db-shm
 *.db-wal
+tsconfig.tsbuildinfo
 .DS_Store

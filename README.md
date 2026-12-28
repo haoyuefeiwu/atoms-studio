@@ -1,69 +1,71 @@
-# Atoms Studio — 多智能体 AI 原生应用构建平台（含后端 OS 进程级隔离沙箱）
+# Atoms Studio — 多智能体 AI 原生应用构建平台（双容器无网后端沙箱 + 非同源隔离预览）
 
-> 受 [Atoms.dev](https://atoms.dev)（MetaGPT / DeepWisdom）启发打造的可运行全栈原型：用户输入一句话想法，由 **Emma (PM) → Bob (Architect) → Alex (Full-Stack Engineer) → Iris (QA & Sandbox Verifier)** 4 位 AI Agent 实时协同生成**多文件前后端工程（`index.html` + `backend.mjs` + `manifest.json`）**，并在**后端 OS 进程级权限隔离沙箱**中真实执行与攻防校验，同时支持**跨设备服务端持久化**与一键独立分享。
+> 受 [Atoms.dev](https://atoms.dev)（MetaGPT / DeepWisdom）启发打造的可运行全栈原型：用户输入一句话想法，由 **Emma (PM) → Bob (Architect) → Alex (Full-Stack Engineer) → Iris (QA & Sandbox Gate)** 4 位 AI Agent 实时协同生成**多文件前后端工程（`index.html` + `backend.mjs` + `manifest.json`）**，在**物理独立的无外网 Docker Sidecar 后端沙箱容器**中真实执行并完成 6 项安全逃逸攻防校验后才允许发布上线，同时支持**跨设备服务端持久化**与一键独立分享。
 
 ## 架构总览
 
 ```mermaid
 flowchart LR
     U["用户输入需求 / 多轮迭代"] --> API["POST /api/projects/:id/generate (SSE)"]
-    API --> Gate{"IP 滑动限流 +<br/>日预算 Micro-USD 熔断"}
+    API --> Gate{"可信 IP 滑动限流 +<br/>SQLite 预扣日预算熔断 +<br/>原子版本锁"}
     Gate --> PM["1. Emma (PM)<br/>输出结构化 JSON PRD"]
-    PM --> Arch["2. Bob (Architect)<br/>组件拆分 + AtomsDB / 后端沙箱契约"]
-    Arch --> Eng["3. Alex (Full-Stack Engineer)<br/>流式生成 index.html + 隔离后端 backend.mjs"]
-    Eng --> QA{"4. Iris (QA & Sandbox)<br/>vm.Script 校验 + 真实 OS 沙箱实跑"}
-    QA -- 未通过 --> Fix["Alex 自动触发 1 轮定向修复"]
-    Fix --> QA
-    QA -- 通过 --> Disk["独立版本工作区<br/>/app/data/sandboxes/:slug/vN/"]
-    Disk --> Sandbox["后端隔离沙箱子进程<br/>Node 24 --permission FS Jail<br/>禁写/禁子进程/禁外联/零宿主密钥/64MB/3s"]
-    Disk --> DB[("Node 24 SQLite WAL<br/>projects / versions / traces / app_kv")]
-    DB --> Preview["实时沙箱预览 & 独立分享页 /p/:slug"]
+    PM --> Arch["2. Bob (Architect)<br/>组件拆分 + AtomsDB / AtomsBackend 契约"]
+    Arch --> Eng["3. Alex (Full-Stack)<br/>流式生成 index.html + backend.mjs"]
+    Eng --> QA{"4. Iris (硬发布门禁)<br/>vm.Script + AtomsDB/Backend 校验<br/>+ 6/6 无网后端沙箱逃逸拦截"}
+    QA -- 未通过 --> Fix["Alex 定向修复 1 轮<br/>仍未过则阻断上线并保留旧版"]
+    QA -- 全部通过 --> Sidecar["独立无网 Docker Sidecar (atoms-studio-sandbox)<br/>internal: true 断网 · read_only · 无 SQLite 卷<br/>无密钥 · cap_drop ALL · 256MB/0.5CPU/64PIDs<br/>Node 24 --permission + module.registerHooks"]
+    QA -- 全部通过 --> DB[("Node 24 SQLite WAL<br/>projects / versions / traces / app_kv / daily_budget")]
+    DB --> Preview["非同源隔离预览 (无 allow-same-origin, postMessage RPC)<br/>& 独立分享页 /p/:slug (Strict CSP + frame-ancestors none)"]
     Preview -- "window.AtomsBackend" --> SandboxRun["POST /api/apps/:slug/sandbox/run"]
-    Preview -- "window.AtomsDB" --> KV["PUT/GET /api/apps/:slug/kv"]
+    Preview -- "window.AtomsDB" --> KV["PUT/GET /api/apps/:slug/kv (严格配额 + kv_rev 乐观锁)"]
 ```
 
-## 核心亮点与安全隔离架构
+## 核心安全隔离与工程架构
 
-1. **真实后端 OS 进程级隔离沙箱（`src/lib/backend-sandbox.ts`）**：
-   - 每个生成的应用版本自动落盘为独立多文件工程（`index.html`、`backend.mjs`、`manifest.json`）；
-   - 每次后端调用派生**短生命周期独立 OS 子进程**运行 `backend.mjs`，通过 Node 24 原生安全模型施加 6 重硬隔离：
-     - `--permission --allow-fs-read=<当前版本工作区>`（越权读取 `/etc/passwd`、宿主机 `atoms.db`、`.env` 直接触发 `ERR_ACCESS_DENIED`）；
-     - **禁止一切文件写入**（不授予 `--allow-fs-write`）；
-     - **禁止派生子进程/Shell/Worker**（调用 `child_process.execSync` 直接触发 `ERR_ACCESS_DENIED`）；
-     - **彻底剥离宿主机环境变量**（沙箱内仅保留 3 个无害标识键，`GEMINI_API_KEY` 严格 `undefined`）；
-     - **禁用沙箱内 SSRF / 外网 `fetch`**（触发 `ERR_SANDBOX_NET_DENIED`）；
-     - **资源硬配额**：`--max-old-space-size=64`（64MB 内存上限）+ `3000ms` 硬超时 `SIGKILL` + `256KB` 输出上限。
-   - 工作台内嵌专属 **「后端沙箱」** 面板及在线探针接口 `GET /api/apps/:slug/sandbox/probe`，可一键实时验证生成后端在独立 PID 进程中执行，并实时运行 5 项安全逃逸攻防自测。
-2. **双层真实跨设备服务端持久化（Node 24 原生 `node:sqlite` WAL）**：
-   - 平台层持久化：项目库、多轮对话、版本快照（`v1 → v2 → v3`）、Agent Trace 与沙箱攻防报告全部存盘；
-   - 应用层跨设备持久化：生成应用通过 `window.AtomsDB` 读写 `/api/apps/:slug/kv`（服务端 SQLite `app_kv` 表），**在无痕窗口或另一台设备打开 `/p/:slug` 均实时同步同一份持久化数据**。
-3. **真实 Multi-Agent SSE 协同流 + 确定性自愈闭环**：
-   - 4 角色实时进度、耗时、Token 与定点整数 Micro-USD 成本遥测；
-   - 前端 `vm.Script` 静态校验 + 预览沙箱运行时错误自动捕获（`ATOMS_PREVIEW_ERROR`）与一键 AI 自愈修复；
-   - 支持版本历史回滚、行级代码 Diff 对比、桌面/手机视口切换、独立分享 `/p/:slug`、单文件导出及 BYOK Key。
+1. **双容器物理隔离的无外网后端沙箱（`sandbox/server.mjs` + `Dockerfile.sandbox` + `compose.production.yml` + `src/lib/backend-sandbox.ts`）**：
+   - **OS / 容器层物理断网与降权隔离**：独立 `atoms-studio-sandbox` Sidecar 容器仅接入 `internal: true` 私有 Docker 网络（**无外网路由，无法访问云元数据或外部主机**）、`read_only: true` 只读根文件系统 + `32MB tmpfs` 一次性临时目录、`cap_drop: ALL`、`no-new-privileges:true`、cgroup 硬限额（`256MB RAM` / `0.5 CPU` / `64 PIDs`）、**不挂载 SQLite 数据卷、不注入 `GEMINI_API_KEY`**；
+   - **进程与模块层纵深防御**：每次调用创建一次性随机目录并在退出后立即销毁（杜绝目录竞态），派生短生命周期 `node --permission --allow-fs-read=<ephemeralRunDir> --max-old-space-size=64` 子进程，并注入 `module.registerHooks` + 封锁 `process.getBuiltinModule / dlopen / binding` 与 `globalThis.fetch`，全面拦截 `node:net / http / https / dns / dgram / tls / child_process / worker_threads / inspector / vm`；
+   - **6 项安全逃逸攻防自测（合成状态，零用户数据泄露）**：通过 `POST /api/apps/:slug/sandbox/probe` 实测并要求全部精准命中明确拒绝码（`fs_etc_passwd`、`fs_host_db`、`child_process`、`net_raw_socket`、`net_ssrf`、`env_secrets`）。
+2. **前端非同源隔离预览与独立分享防护（`src/lib/sandbox-bridge.ts` + `src/components/AtomsWorkspace.tsx` + `src/app/p/[slug]/route.ts`）**：
+   - 工作台预览 `<iframe>` **移除 `allow-same-origin`**，使生成页面运行于完全独立的 opaque `null` 源，无法读取宿主 DOM、Cookie 或用户 BYOK Key（BYOK Key 亦仅驻留 React 内存，绝不写入 `sessionStorage`/`localStorage`）；
+   - 通过严格校验 `ev.source` + `slug` + `version` 的白名单 `postMessage` RPC 透明代理 `window.AtomsDB` 与 `window.AtomsBackend`；
+   - 独立分享路由 `/p/:slug` 严格绑定 `?v=N`（版本不存在返回 `404`），响应附加 `X-Frame-Options: DENY` 与严格 CSP（`frame-ancestors 'none'`, `connect-src 'self'`）。
+3. **双层真实跨设备持久化 + 严格配额与并发控制（`src/lib/db.ts` + `src/lib/costgate.ts`）**：
+   - 单个应用强制配额（单 key ≤ 128B、单值 ≤ 64KB、最多 50 keys、总容量 ≤ 512KB、请求体 ≤ 128KB），超限直接返回 `413` 绝不静默截断；
+   - 后端沙箱 `nextState` 落盘采用 `kv_rev` 乐观锁事务校验，并发冲突返回 `409`；
+   - 生成流水线采用原子 `tryReserveGeneration` 防并发双写，并在调用 LLM 前于 SQLite `daily_budget` 预扣预算，结束（含中途异常）时按实际 Token 用量精准结算。
+4. **硬发布门禁（`src/lib/qa-harness.ts` + `src/lib/orchestrator.ts`）**：
+   - 仅当静态语法、交互控件、`window.AtomsDB` 持久化、`window.AtomsBackend` 联动、安全检查以及 6/6 隔离后端沙箱探针全部通过时，才提升 `activeVersion` 为线上版本；失败版本保留用于排障但不覆盖线上可用版本。
 
 ## 核心接口一览
 
 | 接口 | 说明 |
 |---|---|
-| `GET /api/health` | 健康检查、默认模型与日预算熔断状态 |
+| `GET /api/health` | 精简存活探针（检测 SQLite 与无网后端沙箱 Sidecar 可达性，不泄露内部预算或密钥状态） |
 | `GET / POST /api/projects` | 查询持久化项目列表 / 新建项目 |
-| `GET / PATCH / DELETE /api/projects/:id` | 获取项目详情、多版本回滚、删除项目 |
-| `POST /api/projects/:id/generate` | 启动 4-Agent SSE 流式构建或增量迭代（生成前后端多文件 + 沙箱验收） |
-| `POST /api/apps/:slug/sandbox/run` | 在隔离的 Node 24 OS 权限沙箱子进程中真实执行 `backend.mjs` 并返回 PID/遥测 |
-| `GET /api/apps/:slug/sandbox/probe` | 实时运行后端沙箱功能探针 + 5 项安全逃逸拦截攻防自测 |
-| `GET / PUT / DELETE /api/apps/:slug/kv` | 生成应用的跨设备服务端 SQLite KV 持久化接口 |
-| `GET /p/:slug` | 一键发布的独立可访问应用页面（支持 `?v=版本号`） |
+| `GET / PATCH / DELETE /api/projects/:id` | 获取项目详情、合规版本回滚、删除项目 |
+| `POST /api/projects/:id/generate` | 启动 4-Agent SSE 流式构建或增量迭代（原子版本锁 + 预扣日预算 + 硬发布门禁） |
+| `POST /api/apps/:slug/sandbox/run` | 在无网后端沙箱 Sidecar 中执行指定版本 `backend.mjs`（支持 `kv_rev` 乐观锁落盘） |
+| `GET / POST /api/apps/:slug/sandbox/probe` | `GET` 只读查询已保存探针报告；`POST` 使用合成状态实跑 6 项安全逃逸攻防自测 |
+| `GET / PUT / DELETE /api/apps/:slug/kv` | 生成应用的跨设备服务端 SQLite KV 持久化接口（严格配额校验） |
+| `GET /p/:slug` | 独立可分享应用页面（精确绑定 `?v=版本号`，Strict CSP + `X-Frame-Options: DENY`） |
 
-## 本地启动与验证
+## 本地启动与生产部署
 
 ```bash
+# 本地开发与全量验证
 npm install
 cp .env.example .env.local # 填入 GEMINI_API_KEY
-npm test                   # 含 SQLite、OS 权限沙箱 5 项逃逸拦截、QA 门禁与限流单测
+npm test                   # SQLite配额/乐观锁/预算熔断 + 6项沙箱逃逸拦截 + QA门禁单测
 npm run typecheck
 npm run build
 npm run dev
+
+# 生产双容器编排（主工作台 + 无外网沙箱 Sidecar）
+# 在 .env 中配置强随机 SANDBOX_INTERNAL_TOKEN，.env.production 中配置 GEMINI_API_KEY
+docker build -f Dockerfile.sandbox -t atoms-studio-sandbox:latest .
+docker build -f Dockerfile -t atoms-studio:latest .
+docker compose -f compose.production.yml up -d --no-build --wait
 ```
 
 ## License

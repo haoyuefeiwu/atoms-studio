@@ -1,19 +1,32 @@
-// 沙箱运行桥接器：
-// 1. 为生成的应用注入 window.AtomsDB（由服务端 SQLite app_kv 持久化支撑，并带 localStorage 缓存降级）；
-// 2. 注入 window.onerror / unhandledrejection 监听器，实时向宿主工作室上报运行时报错以支持「一键 AI 修复」。
+// 沙箱运行桥接器（支持非同源透明代理 + 版本精确绑定 + 严格服务端一致性）：
+// 1. 当页面在工作台非同源隔离 iframe（无 allow-same-origin）中运行时，AtomsDB & AtomsBackend 通过 postMessage RPC 经由宿主代理，生成脚本完全无法触碰宿主 DOM 或会话内存；
+// 2. 当页面在独立分享路由 /p/:slug?v=N 打开时，直接请求服务端 API，且精确绑定 versionNum（绝不静默调用错误版本）；
+// 3. 严格区分「服务端明确无该 key」与「离线」，写入失败显式报错而非静默吞异常。
 
-export function buildSandboxBridgeScript(appSlug: string): string {
+export function buildSandboxBridgeScript(
+  appSlug: string,
+  versionNum: number,
+  mode: "embedded" | "standalone"
+): string {
   const safeSlug = JSON.stringify(appSlug);
+  const safeVer = Number(versionNum || 1);
+  const isEmbedded = mode === "embedded";
+
   return `<script>
 (function() {
   var SLUG = ${safeSlug};
-  var LS_PREFIX = "atoms_app_" + SLUG + "_";
+  var VERSION = ${safeVer};
+  var EMBEDDED = ${isEmbedded ? "true" : "false"};
+  var pendingRpc = {};
+  var rpcSeq = 0;
 
   function notifyHostError(message, detail) {
     try {
       if (window.parent && window.parent !== window) {
         window.parent.postMessage({
           type: "ATOMS_PREVIEW_ERROR",
+          slug: SLUG,
+          version: VERSION,
           message: String(message || "Runtime error"),
           detail: String(detail || "")
         }, "*");
@@ -30,64 +43,121 @@ export function buildSandboxBridgeScript(appSlug: string): string {
     notifyHostError(reason, "Promise");
   });
 
-  // 服务端持久化 + 本地降级同步桥
+  if (EMBEDDED) {
+    window.addEventListener("message", function(ev) {
+      var data = ev.data;
+      if (!data || data.type !== "ATOMS_RPC_RESPONSE" || !data.id) return;
+      var entry = pendingRpc[data.id];
+      if (!entry) return;
+      delete pendingRpc[data.id];
+      if (data.ok) entry.resolve(data.payload);
+      else entry.reject(new Error(data.error || "Sandbox bridge RPC failed"));
+    });
+  }
+
+  function callHostRpc(method, args) {
+    return new Promise(function(resolve, reject) {
+      var id = "rpc_" + (++rpcSeq) + "_" + Date.now();
+      var timer = setTimeout(function() {
+        delete pendingRpc[id];
+        reject(new Error("Sandbox bridge RPC timeout"));
+      }, 10000);
+      pendingRpc[id] = {
+        resolve: function(v) { clearTimeout(timer); resolve(v); },
+        reject: function(e) { clearTimeout(timer); reject(e); }
+      };
+      window.parent.postMessage({
+        type: "ATOMS_RPC_REQUEST",
+        id: id,
+        slug: SLUG,
+        version: VERSION,
+        method: method,
+        args: args
+      }, "*");
+    });
+  }
+
+  function encodeTypedValue(value) {
+    return JSON.stringify({ __atoms_v: 1, data: value });
+  }
+
+  function decodeTypedValue(raw) {
+    if (typeof raw !== "string") return raw;
+    try {
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && parsed.__atoms_v === 1 && "data" in parsed) {
+        return parsed.data;
+      }
+      return parsed;
+    } catch (_) {
+      return raw;
+    }
+  }
+
   window.AtomsDB = {
     async get(key, fallback) {
-      try {
-        var res = await fetch("/api/apps/" + encodeURIComponent(SLUG) + "/kv?key=" + encodeURIComponent(key), {
-          cache: "no-store"
-        });
-        if (res.ok) {
-          var data = await res.json();
-          if (data && data.found && data.value !== undefined) {
-            try { localStorage.setItem(LS_PREFIX + key, data.value); } catch (_) {}
-            try { return JSON.parse(data.value); } catch (_) { return data.value; }
-          }
-        }
-      } catch (_) {}
-      try {
-        var cached = localStorage.getItem(LS_PREFIX + key);
-        if (cached !== null) {
-          try { return JSON.parse(cached); } catch (_) { return cached; }
-        }
-      } catch (_) {}
+      if (EMBEDDED) {
+        var res = await callHostRpc("kv_get", { key: key });
+        return res && res.found ? decodeTypedValue(res.value) : fallback;
+      }
+      var r = await fetch("/api/apps/" + encodeURIComponent(SLUG) + "/kv?key=" + encodeURIComponent(key), {
+        cache: "no-store"
+      });
+      if (!r.ok) throw new Error("AtomsDB.get failed: HTTP " + r.status);
+      var data = await r.json();
+      if (data && data.found) return decodeTypedValue(data.value);
       return fallback;
     },
     async set(key, value) {
-      var serialized = typeof value === "string" ? value : JSON.stringify(value);
-      try { localStorage.setItem(LS_PREFIX + key, serialized); } catch (_) {}
-      try {
-        await fetch("/api/apps/" + encodeURIComponent(SLUG) + "/kv", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ key: key, value: serialized })
-        });
-      } catch (_) {}
+      var serialized = encodeTypedValue(value);
+      if (EMBEDDED) {
+        await callHostRpc("kv_set", { key: key, value: serialized });
+        return true;
+      }
+      var r = await fetch("/api/apps/" + encodeURIComponent(SLUG) + "/kv", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: key, value: serialized })
+      });
+      if (!r.ok) {
+        var errBody = await r.json().catch(function() { return {}; });
+        throw new Error(errBody.error || ("AtomsDB.set failed: HTTP " + r.status));
+      }
       return true;
     },
     async remove(key) {
-      try { localStorage.removeItem(LS_PREFIX + key); } catch (_) {}
-      try {
-        await fetch("/api/apps/" + encodeURIComponent(SLUG) + "/kv?key=" + encodeURIComponent(key), {
-          method: "DELETE"
-        });
-      } catch (_) {}
+      if (EMBEDDED) {
+        await callHostRpc("kv_remove", { key: key });
+        return true;
+      }
+      var r = await fetch("/api/apps/" + encodeURIComponent(SLUG) + "/kv?key=" + encodeURIComponent(key), {
+        method: "DELETE"
+      });
+      if (!r.ok) throw new Error("AtomsDB.remove failed: HTTP " + r.status);
       return true;
     }
   };
 
-  // 隔离后端沙箱调用桥（每个生成应用均可在 Node 24 OS 权限沙箱子进程中运行自己的 backend.mjs）
   window.AtomsBackend = {
     async invoke(action, payload) {
-      var res = await fetch("/api/apps/" + encodeURIComponent(SLUG) + "/sandbox/run", {
+      if (EMBEDDED) {
+        return await callHostRpc("sandbox_run", {
+          action: action || "health",
+          payload: payload || {},
+          version: VERSION
+        });
+      }
+      var r = await fetch("/api/apps/" + encodeURIComponent(SLUG) + "/sandbox/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: action || "health", payload: payload || {} })
+        body: JSON.stringify({
+          action: action || "health",
+          payload: payload || {},
+          version: VERSION
+        })
       });
-      var data = await res.json();
-      if (!res.ok) {
-        throw new Error(data && data.error ? data.error : "Sandbox invoke failed");
-      }
+      var data = await r.json();
+      if (!r.ok) throw new Error(data && data.error ? data.error : "Sandbox invoke failed");
       return data;
     }
   };
@@ -95,8 +165,13 @@ export function buildSandboxBridgeScript(appSlug: string): string {
 </script>`;
 }
 
-export function injectSandboxBridge(html: string, appSlug: string): string {
-  const bridge = buildSandboxBridgeScript(appSlug);
+export function injectSandboxBridge(
+  html: string,
+  appSlug: string,
+  versionNum = 1,
+  mode: "embedded" | "standalone" = "standalone"
+): string {
+  const bridge = buildSandboxBridgeScript(appSlug, versionNum, mode);
   if (/<head[\s>]/i.test(html)) {
     return html.replace(/<head([^>]*)>/i, `<head$1>\n${bridge}`);
   }

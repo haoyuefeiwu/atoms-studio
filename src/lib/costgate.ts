@@ -1,7 +1,10 @@
-// 定点整数 Micro-USD 成本计量 + 滑动窗口 IP 限流 + 日预算硬熔断
-// 约定：1 USD = 1,000,000 micro-USD，避免浮点数累计精度漂移
+import { reserveDailyBudgetInDb, settleDailyBudgetInDb } from "./db.ts";
+
+// 定点整数 Micro-USD 成本计量 + 滑动窗口 IP 限流 + SQLite 持久化预扣式日预算熔断
+// 约定：1 USD = 1,000,000 micro-USD，避免浮点数累计精度漂移与并发超支
 
 export const MICRO_USD_PER_USD = 1_000_000;
+export const DEFAULT_RUN_RESERVATION_MICRO_USD = 80_000; // 单次生成预扣 $0.08，结束后按真实用量精准多退少补
 
 interface ModelRate {
   inputMicroPer1M: number;
@@ -9,7 +12,6 @@ interface ModelRate {
 }
 
 const MODEL_RATES: Record<string, ModelRate> = {
-  // 参考估算费率（以 micro-USD / 1M tokens 计量）
   "gemini-helium": { inputMicroPer1M: 300_000, outputMicroPer1M: 1_200_000 },
   "gemini-4-neon": { inputMicroPer1M: 1_250_000, outputMicroPer1M: 5_000_000 },
   "gemini-3.5-flash-lite": { inputMicroPer1M: 100_000, outputMicroPer1M: 400_000 },
@@ -32,7 +34,23 @@ export function formatMicroUsd(microUsd: number): string {
   return `$${usd.toFixed(4)}`;
 }
 
-// 按 IP 维护 1 小时滑动窗口限流（防止公开 Demo 链接被恶意脚本刷爆）
+// 优先信任 Cloudflare / Caddy 入口代理写入的来源 IP，避免伪造首个 x-forwarded-for 绕过限流
+export function extractTrustedClientIp(headers: Headers): string {
+  const cfIp = headers.get("cf-connecting-ip")?.trim();
+  if (cfIp) return cfIp;
+  const realIp = headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  const xff = headers.get("x-forwarded-for");
+  if (xff) {
+    const parts = xff
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1];
+  }
+  return "local";
+}
+
 const ipWindowMap = new Map<string, number[]>();
 const WINDOW_MS = 60 * 60 * 1000;
 
@@ -56,34 +74,42 @@ export function checkRateLimit(
   return { allowed: true, remaining: Math.max(0, maxPerHour - timestamps.length), retryAfterSec: 0 };
 }
 
-// 全局单日成本硬熔断（仅约束服务端免费试用 Key，用户自带 BYOK Key 不受此限制）
-let currentDayKey = new Date().toISOString().slice(0, 10);
-let dailySpentMicroUsd = 0;
-
-export function checkDailyBudget(): {
-  allowed: boolean;
-  spentMicroUsd: number;
-  limitMicroUsd: number;
-} {
-  const today = new Date().toISOString().slice(0, 10);
-  if (today !== currentDayKey) {
-    currentDayKey = today;
-    dailySpentMicroUsd = 0;
-  }
-  const limitUsd = Number(process.env.DAILY_BUDGET_USD || 5);
-  const limitMicroUsd = Math.round(limitUsd * MICRO_USD_PER_USD);
-  return {
-    allowed: dailySpentMicroUsd < limitMicroUsd,
-    spentMicroUsd: dailySpentMicroUsd,
-    limitMicroUsd,
-  };
+export interface BudgetReservation {
+  dayKey: string;
+  reservedMicroUsd: number;
+  settle: (actualSpentMicroUsd: number) => void;
+  release: () => void;
 }
 
-export function recordDailySpend(costMicroUsd: number): void {
-  const today = new Date().toISOString().slice(0, 10);
-  if (today !== currentDayKey) {
-    currentDayKey = today;
-    dailySpentMicroUsd = 0;
+// 启动前在 SQLite 中原子预留预算，确保并发请求或中途报错都不会超支漏记
+export function reserveServerDailyBudget(
+  estimatedMicroUsd = DEFAULT_RUN_RESERVATION_MICRO_USD
+): { allowed: true; reservation: BudgetReservation } | { allowed: false } {
+  const dayKey = new Date().toISOString().slice(0, 10);
+  const limitUsd = Number(process.env.DAILY_BUDGET_USD || 5);
+  const limitMicroUsd = Math.round(limitUsd * MICRO_USD_PER_USD);
+
+  const res = reserveDailyBudgetInDb(dayKey, estimatedMicroUsd, limitMicroUsd);
+  if (!res.allowed) {
+    return { allowed: false };
   }
-  dailySpentMicroUsd += Math.max(0, costMicroUsd);
+
+  let closed = false;
+  return {
+    allowed: true,
+    reservation: {
+      dayKey,
+      reservedMicroUsd: estimatedMicroUsd,
+      settle(actualSpentMicroUsd: number) {
+        if (closed) return;
+        closed = true;
+        settleDailyBudgetInDb(dayKey, estimatedMicroUsd, actualSpentMicroUsd);
+      },
+      release() {
+        if (closed) return;
+        closed = true;
+        settleDailyBudgetInDb(dayKey, estimatedMicroUsd, 0);
+      },
+    },
+  };
 }

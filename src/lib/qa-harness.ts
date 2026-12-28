@@ -2,16 +2,14 @@ import vm from "node:vm";
 import type { QACheckItem, QAReport } from "./types";
 
 // Iris（QA Agent）确定性静态与语法门禁：
-// 零成本、毫秒级校验生成的 HTML 应用，发现 JS 语法错误或关键结构缺失时触发 Alex 自动修复。
+// 零成本、毫秒级校验生成的 HTML 应用，发现 JS 语法错误、未接 AtomsDB / AtomsBackend 或越权调用时拦截发布并触发 Alex 自动修复。
 
 export function extractHtmlFromModelOutput(raw: string): string {
   const trimmed = raw.trim();
-  // 优先提取 ```html ... ``` 代码块
   const fenced = trimmed.match(/```(?:html)?\s*\n([\s\S]*?)```/i);
   if (fenced && fenced[1]) {
     return fenced[1].trim();
   }
-  // 次优提取从 <!DOCTYPE html> 或 <html 开始到 </html> 结束的完整文档
   const docStart = trimmed.search(/<!doctype\s+html|<html[\s>]/i);
   if (docStart >= 0) {
     const docEnd = trimmed.lastIndexOf("</html>");
@@ -60,21 +58,35 @@ export function runQAHarness(html: string, repaired = false): QAReport {
     errors.push("App lacks interactive controls or event listeners.");
   }
 
-  // 3. 数据持久化接线检查（window.AtomsDB 或 localStorage）
-  const hasPersistence = /(AtomsDB|localStorage)/i.test(html);
+  // 3. 跨设备服务端持久化接线检查（必须接入 window.AtomsDB，仅 localStorage 不够）
+  const hasAtomsDb = /\bAtomsDB\s*\.\s*(get|set)\b/.test(html);
   checks.push({
     id: "persistence_hook",
-    label: "数据持久化接线（AtomsDB / localStorage）",
-    passed: hasPersistence,
-    detail: hasPersistence
-      ? "已接入状态持久化存储，刷新页面可保留用户数据"
-      : "未检测到 AtomsDB 或 localStorage 持久化调用",
+    label: "跨设备持久化接线（window.AtomsDB）",
+    passed: hasAtomsDb,
+    detail: hasAtomsDb
+      ? "已接入 window.AtomsDB 服务端持久化读写，支持跨刷新与跨设备同步"
+      : "未检测到 window.AtomsDB.get/set 服务端持久化调用",
   });
-  if (!hasPersistence) {
-    errors.push("App does not persist user data via window.AtomsDB or localStorage.");
+  if (!hasAtomsDb) {
+    errors.push("App must persist user data via window.AtomsDB.get/set.");
   }
 
-  // 4. 使用 Node vm.Script 确定性校验所有内联 <script> 的 JavaScript 语法
+  // 4. 前后端隔离沙箱联动检查（确认前端真实调用 window.AtomsBackend.invoke）
+  const hasAtomsBackend = /\bAtomsBackend\s*\.\s*invoke\b/.test(html);
+  checks.push({
+    id: "backend_sandbox_hook",
+    label: "隔离后端沙箱联动（window.AtomsBackend）",
+    passed: hasAtomsBackend,
+    detail: hasAtomsBackend
+      ? "前端已真实对接 window.AtomsBackend.invoke 隔离后端服务"
+      : "未检测到 window.AtomsBackend.invoke 调用，前后端未打通",
+  });
+  if (!hasAtomsBackend) {
+    errors.push("App must invoke window.AtomsBackend.invoke(...) to connect the isolated backend sandbox.");
+  }
+
+  // 5. 使用 Node vm.Script 确定性校验所有内联 <script> 的 JavaScript 语法
   const scriptRegex = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
   const scriptErrors: string[] = [];
   let scriptCount = 0;
@@ -109,24 +121,26 @@ export function runQAHarness(html: string, repaired = false): QAReport {
     );
   }
 
-  // 5. 沙箱安全边界检查（禁止逃逸父窗口导航或破坏宿主页面）
+  // 6. 沙箱安全边界检查（禁止逃逸父窗口导航或读取敏感 Cookie）
   const unsafeEscape = /(window\.top\.location|parent\.location|document\.cookie)/i.test(html);
   checks.push({
     id: "sandbox_safety",
-    label: "沙箱安全隔离检查",
+    label: "前端沙箱安全隔离检查",
     passed: !unsafeEscape,
     detail: unsafeEscape
       ? "检测到潜在的父窗口跳转或 Cookie 读取风险"
       : "未发现越权访问宿主窗口或敏感 Cookie 的危险调用",
   });
-  if (unsafeEscape) {
+  if (!unsafeEscape) {
+    // ok
+  } else {
     errors.push("Unsafe parent window or cookie access detected.");
   }
 
   const passedCount = checks.filter((c) => c.passed).length;
   const score = Math.round((passedCount / checks.length) * 100);
-  // 核心硬条件：结构完整 + JS 语法无误 + 沙箱安全
-  const criticalPassed = hasDocStructure && jsValid && !unsafeEscape;
+  const criticalPassed =
+    hasDocStructure && hasInteractiveLogic && hasAtomsDb && hasAtomsBackend && jsValid && !unsafeEscape;
 
   return {
     passed: criticalPassed && errors.length === 0,

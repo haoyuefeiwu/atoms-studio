@@ -14,7 +14,20 @@ import type {
   SandboxReport,
 } from "./types";
 
-// 单例 SQLite 连接（基于 Node 24 原生 node:sqlite，零 C++ 原生编译依赖）
+// 严格 KV 配额常量（拒绝静默截断，超限显式抛出 400/413 错误）
+export const MAX_KV_KEY_BYTES = 128;
+export const MAX_KV_VALUE_BYTES = 64 * 1024;
+export const MAX_KV_KEYS_PER_PROJECT = 50;
+export const MAX_KV_TOTAL_BYTES_PER_PROJECT = 512 * 1024;
+
+export class AppStorageError extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
 let dbInstance: DatabaseSync | null = null;
 
 function resolveDbPath(): string {
@@ -29,15 +42,14 @@ export function getDb(): DatabaseSync {
   if (dbInstance) return dbInstance;
   const dbPath = resolveDbPath();
   const db = new DatabaseSync(dbPath);
-  // 开启 WAL 模式提升并发读写性能，防止多请求锁库
   db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA foreign_keys = ON;");
   initSchema(db);
   dbInstance = db;
   return db;
 }
 
-// 供自动化测试注入独立内存/临时数据库
 export function resetDbForTests(customDbPath?: string): DatabaseSync {
   if (dbInstance) {
     try {
@@ -63,6 +75,7 @@ function initSchema(db: DatabaseSync): void {
       prompt TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'idle',
       active_version INTEGER NOT NULL DEFAULT 0,
+      kv_rev INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -123,19 +136,43 @@ function initSchema(db: DatabaseSync): void {
       FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS daily_budget (
+      day_key TEXT PRIMARY KEY,
+      spent_micro_usd INTEGER NOT NULL DEFAULT 0,
+      reserved_micro_usd INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_messages_project ON messages(project_id, id);
     CREATE INDEX IF NOT EXISTS idx_versions_project ON versions(project_id, version_num);
     CREATE INDEX IF NOT EXISTS idx_traces_project ON agent_traces(project_id, version_num, id);
   `);
 
-  // 兼容存量 SQLite 数据库的幂等增量迁移（零停机新增多文件后端代码与沙箱验收报告列）
-  const cols = db.prepare(`PRAGMA table_info(versions)`).all() as Array<{ name: string }>;
-  const colNames = new Set(cols.map((c) => c.name));
-  if (!colNames.has("backend_code")) {
+  // 幂等增量迁移，兼容存量生产 SQLite
+  const vCols = new Set(
+    (db.prepare(`PRAGMA table_info(versions)`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!vCols.has("backend_code")) {
     db.exec(`ALTER TABLE versions ADD COLUMN backend_code TEXT NOT NULL DEFAULT '';`);
   }
-  if (!colNames.has("sandbox_report_json")) {
+  if (!vCols.has("sandbox_report_json")) {
     db.exec(`ALTER TABLE versions ADD COLUMN sandbox_report_json TEXT;`);
+  }
+  const pCols = new Set(
+    (db.prepare(`PRAGMA table_info(projects)`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!pCols.has("kv_rev")) {
+    db.exec(`ALTER TABLE projects ADD COLUMN kv_rev INTEGER NOT NULL DEFAULT 0;`);
+  }
+}
+
+export function checkDbHealth(): boolean {
+  try {
+    const db = getDb();
+    db.prepare(`SELECT 1 AS ok`).get();
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -232,8 +269,8 @@ export function createProject(prompt: string, title?: string): Project {
   const ts = nowISO();
 
   db.prepare(
-    `INSERT INTO projects (id, slug, title, prompt, status, active_version, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'idle', 0, ?, ?)`
+    `INSERT INTO projects (id, slug, title, prompt, status, active_version, kv_rev, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'idle', 0, 0, ?, ?)`
   ).run(id, slug, cleanTitle, prompt.trim(), ts, ts);
 
   return getProjectById(id)!;
@@ -261,6 +298,55 @@ export function getProjectBySlug(slug: string): Project | null {
     .prepare(`SELECT * FROM projects WHERE slug = ?`)
     .get(slug) as Record<string, unknown> | undefined;
   return row ? mapProject(row) : null;
+}
+
+// 原子抢占项目生成锁并预留唯一递增版本号，彻底杜绝并发生成版本号冲突与工作区覆写竞态
+export function tryReserveGeneration(
+  projectId: string
+): { acquired: true; versionNum: number; project: Project } | { acquired: false; reason: string } {
+  const db = getDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const row = db
+      .prepare(`SELECT * FROM projects WHERE id = ?`)
+      .get(projectId) as Record<string, unknown> | undefined;
+    if (!row) {
+      db.exec("ROLLBACK");
+      return { acquired: false, reason: "项目不存在" };
+    }
+    const status = String(row.status);
+    const updatedMs = Date.parse(String(row.updated_at || 0));
+    // 超过 3 分钟未收尾的僵尸 generating 状态允许自动接管恢复
+    const isStaleLock = status === "generating" && Date.now() - updatedMs > 180_000;
+    if (status === "generating" && !isStaleLock) {
+      db.exec("ROLLBACK");
+      return { acquired: false, reason: "该项目正在构建中，请等待当前任务完成后再提交新迭代" };
+    }
+
+    const vRow = db
+      .prepare(`SELECT COALESCE(MAX(version_num), 0) AS max_v FROM versions WHERE project_id = ?`)
+      .get(projectId) as Record<string, unknown>;
+    const versionNum = Number(vRow?.max_v || 0) + 1;
+
+    db.prepare(`UPDATE projects SET status = 'generating', updated_at = ? WHERE id = ?`).run(
+      nowISO(),
+      projectId
+    );
+    db.exec("COMMIT");
+
+    return {
+      acquired: true,
+      versionNum,
+      project: getProjectById(projectId)!,
+    };
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // 忽略回滚异常
+    }
+    throw err;
+  }
 }
 
 export function updateProjectMeta(
@@ -414,14 +500,6 @@ export function saveAgentTrace(input: {
   };
 }
 
-export function getNextVersionNum(projectId: string): number {
-  const db = getDb();
-  const row = db
-    .prepare(`SELECT COALESCE(MAX(version_num), 0) AS max_v FROM versions WHERE project_id = ?`)
-    .get(projectId) as Record<string, unknown>;
-  return Number(row?.max_v || 0) + 1;
-}
-
 export function getVersion(projectId: string, versionNum: number): ProjectVersion | null {
   const db = getDb();
   const row = db
@@ -456,31 +534,269 @@ export function getProjectDetail(id: string): ProjectDetail | null {
   return { project, messages, versions, traces };
 }
 
-// ---------- 生成应用的跨设备服务端持久化 KV 存储（window.AtomsDB 后端支撑） ----------
+// ---------- 生成应用的跨设备服务端持久化 KV 存储（严格配额校验 + 事务原子性与乐观锁） ----------
 
-export function listAppKV(projectId: string): Record<string, string> {
+function validateKVEntry(key: string, value: string): void {
+  const trimmedKey = key.trim();
+  if (!trimmedKey) {
+    throw new AppStorageError("KV key 不能为空", 400);
+  }
+  if (Buffer.byteLength(trimmedKey, "utf8") > MAX_KV_KEY_BYTES) {
+    throw new AppStorageError(`KV key 长度不能超过 ${MAX_KV_KEY_BYTES} 字节`, 400);
+  }
+  if (Buffer.byteLength(value, "utf8") > MAX_KV_VALUE_BYTES) {
+    throw new AppStorageError(`单个 KV 值不能超过 ${MAX_KV_VALUE_BYTES} 字节`, 413);
+  }
+}
+
+export function getAppKVKey(projectId: string, key: string): { found: boolean; value?: string } {
   const db = getDb();
+  const row = db
+    .prepare(`SELECT value FROM app_kv WHERE project_id = ? AND key = ?`)
+    .get(projectId, key) as Record<string, unknown> | undefined;
+  if (!row) return { found: false };
+  return { found: true, value: String(row.value) };
+}
+
+export function listAppKVWithRev(projectId: string): { rev: number; items: Record<string, string> } {
+  const db = getDb();
+  const pRow = db
+    .prepare(`SELECT kv_rev FROM projects WHERE id = ?`)
+    .get(projectId) as Record<string, unknown> | undefined;
   const rows = db
     .prepare(`SELECT key, value FROM app_kv WHERE project_id = ?`)
     .all(projectId) as Record<string, unknown>[];
-  const out: Record<string, string> = {};
+  const items: Record<string, string> = {};
   for (const r of rows) {
-    out[String(r.key)] = String(r.value);
+    items[String(r.key)] = String(r.value);
   }
-  return out;
+  return { rev: Number(pRow?.kv_rev || 0), items };
 }
 
-export function setAppKV(projectId: string, key: string, value: string): void {
+export function listAppKV(projectId: string): Record<string, string> {
+  return listAppKVWithRev(projectId).items;
+}
+
+export function setAppKV(projectId: string, key: string, value: string): number {
+  validateKVEntry(key, value);
   const db = getDb();
   const ts = nowISO();
-  db.prepare(
-    `INSERT INTO app_kv (project_id, key, value, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(project_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-  ).run(projectId, key.slice(0, 128), value.slice(0, 200_000), ts);
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const existingRows = db
+      .prepare(`SELECT key, value FROM app_kv WHERE project_id = ?`)
+      .all(projectId) as Array<{ key: string; value: string }>;
+
+    let exists = false;
+    let totalBytes = 0;
+    for (const r of existingRows) {
+      if (r.key === key) {
+        exists = true;
+      } else {
+        totalBytes += Buffer.byteLength(r.key, "utf8") + Buffer.byteLength(r.value, "utf8");
+      }
+    }
+
+    const nextKeyCount = exists ? existingRows.length : existingRows.length + 1;
+    const nextTotalBytes =
+      totalBytes + Buffer.byteLength(key, "utf8") + Buffer.byteLength(value, "utf8");
+
+    if (nextKeyCount > MAX_KV_KEYS_PER_PROJECT) {
+      throw new AppStorageError(`单个应用最多持久化 ${MAX_KV_KEYS_PER_PROJECT} 个 key`, 413);
+    }
+    if (nextTotalBytes > MAX_KV_TOTAL_BYTES_PER_PROJECT) {
+      throw new AppStorageError(
+        `单个应用总存储配额已达上限 (${Math.round(MAX_KV_TOTAL_BYTES_PER_PROJECT / 1024)} KB)`,
+        413
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO app_kv (project_id, key, value, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(project_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).run(projectId, key, value, ts);
+
+    db.prepare(`UPDATE projects SET kv_rev = kv_rev + 1, updated_at = ? WHERE id = ?`).run(
+      ts,
+      projectId
+    );
+    const revRow = db
+      .prepare(`SELECT kv_rev FROM projects WHERE id = ?`)
+      .get(projectId) as Record<string, unknown>;
+    db.exec("COMMIT");
+    return Number(revRow?.kv_rev || 1);
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // 忽略回滚异常
+    }
+    throw err;
+  }
+}
+
+// 隔离后端执行后原子提交增量 nextState，使用乐观锁 kv_rev 防止并发 KV 更新被静默覆盖
+export function commitSandboxStateChanges(
+  projectId: string,
+  expectedRev: number,
+  changes: Record<string, unknown>
+): { committed: boolean; rev: number } {
+  const entries = Object.entries(changes);
+  if (entries.length === 0) return { committed: true, rev: expectedRev };
+
+  const serializedEntries: Array<[string, string]> = [];
+  for (const [k, v] of entries) {
+    const serialized = typeof v === "string" ? v : JSON.stringify(v ?? null);
+    validateKVEntry(k, serialized);
+    serializedEntries.push([k, serialized]);
+  }
+
+  const db = getDb();
+  const ts = nowISO();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const pRow = db
+      .prepare(`SELECT kv_rev FROM projects WHERE id = ?`)
+      .get(projectId) as Record<string, unknown> | undefined;
+    const currentRev = Number(pRow?.kv_rev || 0);
+    if (currentRev !== expectedRev) {
+      db.exec("ROLLBACK");
+      return { committed: false, rev: currentRev };
+    }
+
+    const existingRows = db
+      .prepare(`SELECT key, value FROM app_kv WHERE project_id = ?`)
+      .all(projectId) as Array<{ key: string; value: string }>;
+    const map = new Map(existingRows.map((r) => [r.key, r.value]));
+    for (const [k, v] of serializedEntries) {
+      map.set(k, v);
+    }
+    if (map.size > MAX_KV_KEYS_PER_PROJECT) {
+      throw new AppStorageError(`单个应用最多持久化 ${MAX_KV_KEYS_PER_PROJECT} 个 key`, 413);
+    }
+    let totalBytes = 0;
+    for (const [k, v] of map.entries()) {
+      totalBytes += Buffer.byteLength(k, "utf8") + Buffer.byteLength(v, "utf8");
+    }
+    if (totalBytes > MAX_KV_TOTAL_BYTES_PER_PROJECT) {
+      throw new AppStorageError("应用总持久化配额已达上限", 413);
+    }
+
+    const stmt = db.prepare(
+      `INSERT INTO app_kv (project_id, key, value, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(project_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    );
+    for (const [k, v] of serializedEntries) {
+      stmt.run(projectId, k, v, ts);
+    }
+    db.prepare(`UPDATE projects SET kv_rev = kv_rev + 1, updated_at = ? WHERE id = ?`).run(
+      ts,
+      projectId
+    );
+    db.exec("COMMIT");
+    return { committed: true, rev: currentRev + 1 };
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // 忽略回滚异常
+    }
+    throw err;
+  }
 }
 
 export function deleteAppKV(projectId: string, key: string): void {
   const db = getDb();
-  db.prepare(`DELETE FROM app_kv WHERE project_id = ? AND key = ?`).run(projectId, key);
+  const ts = nowISO();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(`DELETE FROM app_kv WHERE project_id = ? AND key = ?`).run(projectId, key);
+    db.prepare(`UPDATE projects SET kv_rev = kv_rev + 1, updated_at = ? WHERE id = ?`).run(
+      ts,
+      projectId
+    );
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // 忽略回滚异常
+    }
+    throw err;
+  }
+}
+
+// ---------- SQLite 持久化日预算预扣/结算账本（防止并发请求绕过免费额度熔断） ----------
+
+export function reserveDailyBudgetInDb(
+  dayKey: string,
+  amountMicroUsd: number,
+  limitMicroUsd: number
+): { allowed: boolean; spentMicroUsd: number; reservedMicroUsd: number } {
+  const db = getDb();
+  const ts = nowISO();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `INSERT OR IGNORE INTO daily_budget (day_key, spent_micro_usd, reserved_micro_usd, updated_at)
+       VALUES (?, 0, 0, ?)`
+    ).run(dayKey, ts);
+    const row = db
+      .prepare(`SELECT spent_micro_usd, reserved_micro_usd FROM daily_budget WHERE day_key = ?`)
+      .get(dayKey) as { spent_micro_usd: number; reserved_micro_usd: number };
+
+    const spent = Number(row.spent_micro_usd || 0);
+    const reserved = Number(row.reserved_micro_usd || 0);
+    if (spent + reserved + amountMicroUsd > limitMicroUsd) {
+      db.exec("ROLLBACK");
+      return { allowed: false, spentMicroUsd: spent, reservedMicroUsd: reserved };
+    }
+
+    db.prepare(
+      `UPDATE daily_budget SET reserved_micro_usd = reserved_micro_usd + ?, updated_at = ? WHERE day_key = ?`
+    ).run(amountMicroUsd, ts, dayKey);
+    db.exec("COMMIT");
+    return { allowed: true, spentMicroUsd: spent, reservedMicroUsd: reserved + amountMicroUsd };
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // 忽略回滚异常
+    }
+    throw err;
+  }
+}
+
+export function settleDailyBudgetInDb(
+  dayKey: string,
+  reservedAmountMicroUsd: number,
+  actualSpentMicroUsd: number
+): void {
+  const db = getDb();
+  const ts = nowISO();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `INSERT OR IGNORE INTO daily_budget (day_key, spent_micro_usd, reserved_micro_usd, updated_at)
+       VALUES (?, 0, 0, ?)`
+    ).run(dayKey, ts);
+    db.prepare(
+      `UPDATE daily_budget
+       SET reserved_micro_usd = MAX(0, reserved_micro_usd - ?),
+           spent_micro_usd = spent_micro_usd + ?,
+           updated_at = ?
+       WHERE day_key = ?`
+    ).run(Math.max(0, reservedAmountMicroUsd), Math.max(0, actualSpentMicroUsd), ts, dayKey);
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // 忽略回滚异常
+    }
+    throw err;
+  }
 }

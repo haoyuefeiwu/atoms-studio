@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { checkDailyBudget, checkRateLimit } from "@/lib/costgate";
-import { getProjectById } from "@/lib/db";
+import {
+  type BudgetReservation,
+  checkRateLimit,
+  extractTrustedClientIp,
+  reserveServerDailyBudget,
+} from "@/lib/costgate";
+import { getProjectById, tryReserveGeneration, updateProjectMeta } from "@/lib/db";
 import { resolveApiKey } from "@/lib/gemini";
 import { runMultiAgentPipeline } from "@/lib/orchestrator";
 import type { SSEEvent } from "@/lib/types";
@@ -8,30 +13,24 @@ import type { SSEEvent } from "@/lib/types";
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
 
-function extractClientIp(req: NextRequest): string {
-  const xff = req.headers.get("x-forwarded-for");
-  if (xff) return xff.split(",")[0].trim();
-  return req.headers.get("x-real-ip") || "local";
-}
-
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
-  const project = getProjectById(id);
-  if (!project) {
+  const existingProject = getProjectById(id);
+  if (!existingProject) {
     return NextResponse.json({ error: "项目不存在" }, { status: 404 });
   }
 
-  let body: { prompt?: string; model?: string };
+  let body: { prompt?: string; model?: string; baseVersion?: number };
   try {
-    body = (await req.json()) as { prompt?: string; model?: string };
+    body = (await req.json()) as { prompt?: string; model?: string; baseVersion?: number };
   } catch {
     return NextResponse.json({ error: "请求体不是有效 JSON" }, { status: 400 });
   }
 
-  const prompt = (body.prompt || project.prompt || "").trim();
+  const prompt = (body.prompt || existingProject.prompt || "").trim();
   if (!prompt || prompt.length < 2) {
     return NextResponse.json({ error: "需求内容不能为空" }, { status: 400 });
   }
@@ -48,9 +47,9 @@ export async function POST(
     );
   }
 
-  // 使用服务端免费试用 Key 时，强制过 IP 限流与日预算熔断门禁
+  // 使用服务端免费试用 Key 时，先过可信 IP 限流门禁
   if (!isByok) {
-    const clientIp = extractClientIp(req);
+    const clientIp = extractTrustedClientIp(req.headers);
     const rl = checkRateLimit(clientIp);
     if (!rl.allowed) {
       return NextResponse.json(
@@ -62,18 +61,36 @@ export async function POST(
         { status: 429 }
       );
     }
+  }
 
-    const budget = checkDailyBudget();
+  // 原子抢占项目生成锁与唯一递增版本号，阻止并发双写覆盖
+  const prevStatus = existingProject.status === "generating" ? "ready" : existingProject.status;
+  const reservation = tryReserveGeneration(id);
+  if (!reservation.acquired) {
+    return NextResponse.json({ error: reservation.reason }, { status: 409 });
+  }
+
+  // 在发起任何 LLM 调用前，原子预扣 SQLite 日预算（失败立即回滚生成锁）
+  let budgetReservation: BudgetReservation | undefined;
+  if (!isByok) {
+    const budget = reserveServerDailyBudget();
     if (!budget.allowed) {
+      updateProjectMeta(id, { status: prevStatus });
       return NextResponse.json(
         {
           error:
-            "今日公共演示免费额度已触达日预算熔断线，请在右上角「设置」中填入你自己的 Gemini API Key（仅存本地会话）即可继续体验。",
+            "今日公共演示免费额度已触达日预算熔断线，请在右上角「设置」中填入你自己的 Gemini API Key（仅存当前标签页内存）即可继续体验。",
         },
         { status: 402 }
       );
     }
+    budgetReservation = budget.reservation;
   }
+
+  const baseVersionNum =
+    typeof body.baseVersion === "number" && Number.isInteger(body.baseVersion) && body.baseVersion > 0
+      ? body.baseVersion
+      : undefined;
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -89,15 +106,20 @@ export async function POST(
       try {
         await runMultiAgentPipeline({
           projectId: id,
+          versionNum: reservation.versionNum,
+          previousStatus: prevStatus,
+          baseVersionNum,
           userPrompt: prompt,
           apiKey,
           isByok,
           requestedModel: body.model,
+          budgetReservation,
           emit: send,
         });
       } catch {
-        // 错误已通过 run_error 事件推送给前端
+        // 错误已通过 run_error 事件推送并在 orchestrator 中结算预算与状态
       } finally {
+        budgetReservation?.release();
         try {
           controller.close();
         } catch {

@@ -32,6 +32,7 @@ import {
   X,
 } from "lucide-react";
 import { DiffViewer } from "./DiffViewer";
+import { injectSandboxBridge } from "@/lib/sandbox-bridge";
 import {
   STARTER_TEMPLATES,
   type AgentRole,
@@ -59,16 +60,23 @@ interface LiveAgentStep {
   costMicroUsd?: number;
 }
 
+interface SandboxRunOutput {
+  ok: boolean;
+  result: unknown;
+  error?: string;
+  telemetry: SandboxExecutionTelemetry;
+}
+
 const INITIAL_AGENTS: LiveAgentStep[] = [
   { role: "pm", name: "Emma · 产品经理", status: "pending", label: "等待需求输入" },
   { role: "architect", name: "Bob · 架构师", status: "pending", label: "等待 PRD" },
   { role: "engineer", name: "Alex · 全栈工程师", status: "pending", label: "等待技术方案" },
-  { role: "qa", name: "Iris · QA 门禁官", status: "pending", label: "等待代码校验" },
+  { role: "qa", name: "Iris · QA 门禁官", status: "pending", label: "等待代码与沙箱校验" },
 ];
 
 const QUICK_REFINEMENTS = [
   "新增一条示例数据并优化配色对比度与视觉层次",
-  "增加一键导出 CSV/JSON 数据功能，并添加清空重置按钮",
+  "增加一键调用隔离后端导出 CSV/JSON 数据功能，并添加清空重置按钮",
   "进一步优化手机端小屏排版和交互按钮手感",
 ];
 
@@ -78,12 +86,76 @@ function formatCost(microUsd: number): string {
   return `$${usd.toFixed(4)}`;
 }
 
+// 零 dangerouslySetInnerHTML 的轻量安全 Markdown 渲染器（用于架构说明，杜绝裸露 ### / **）
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return tokens.map((tok, i) => {
+    if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+      return (
+        <strong key={i} className="font-semibold text-slate-100">
+          {tok.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+      return (
+        <code
+          key={i}
+          className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[11px] text-cyan-300"
+        >
+          {tok.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={i}>{tok}</React.Fragment>;
+  });
+}
+
+function SafeMarkdown({ content }: { content: string }) {
+  const lines = content.split("\n");
+  return (
+    <div className="space-y-1.5 text-xs leading-relaxed text-slate-300">
+      {lines.map((rawLine, idx) => {
+        const line = rawLine.trimEnd();
+        if (!line.trim()) return <div key={idx} className="h-1" />;
+        const hMatch = line.match(/^#{1,4}\s+(.*)$/);
+        if (hMatch) {
+          return (
+            <div key={idx} className="pt-1 text-xs font-semibold text-slate-100">
+              {renderInlineMarkdown(hMatch[1])}
+            </div>
+          );
+        }
+        const ulMatch = line.match(/^[-*]\s+(.*)$/);
+        if (ulMatch) {
+          return (
+            <div key={idx} className="flex items-start gap-2 pl-1">
+              <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-cyan-400" />
+              <span>{renderInlineMarkdown(ulMatch[1])}</span>
+            </div>
+          );
+        }
+        const olMatch = line.match(/^(\d+\.)\s+(.*)$/);
+        if (olMatch) {
+          return (
+            <div key={idx} className="flex items-start gap-2 pl-1">
+              <span className="font-mono text-[11px] text-indigo-300">{olMatch[1]}</span>
+              <span>{renderInlineMarkdown(olMatch[2])}</span>
+            </div>
+          );
+        }
+        return <p key={idx}>{renderInlineMarkdown(line)}</p>;
+      })}
+    </div>
+  );
+}
+
 export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[] }) {
   const [projects, setProjects] = useState<Project[]>(initialProjects);
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [selectedVersionNum, setSelectedVersionNum] = useState<number>(0);
 
-  // 提示词与模型配置
+  // 提示词与模型配置（BYOK Key 严格仅存 React 内存，绝不落盘 sessionStorage/localStorage）
   const [launchpadPrompt, setLaunchpadPrompt] = useState("");
   const [followUpPrompt, setFollowUpPrompt] = useState("");
   const [model, setModel] = useState<string>("gemini-helium");
@@ -91,12 +163,13 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
   const [showSettings, setShowSettings] = useState(false);
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
 
-  // 生成流式状态
+  // 生成流式状态与 runId 防串台守卫
   const [isGenerating, setIsGenerating] = useState(false);
   const [liveAgents, setLiveAgents] = useState<LiveAgentStep[]>(INITIAL_AGENTS);
   const [streamingCode, setStreamingCode] = useState("");
   const [streamChars, setStreamChars] = useState(0);
   const [runError, setRunError] = useState<string | null>(null);
+  const activeRunIdRef = useRef<number>(0);
 
   // 右侧工作台状态
   const [rightTab, setRightTab] = useState<RightTab>("preview");
@@ -109,55 +182,148 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
   );
   const [toast, setToast] = useState<string | null>(null);
 
-  // 后端隔离沙箱实测面板状态
+  // 后端隔离沙箱实测面板状态（严格按 projectId:versionNum 隔离索引，防止切换版本串台）
   const [sandboxRunning, setSandboxRunning] = useState(false);
-  const [sandboxAction, setSandboxAction] = useState<"health" | "echo_validate" | "export_summary_csv">("health");
-  const [sandboxRunOutput, setSandboxRunOutput] = useState<{
-    ok: boolean;
-    result: unknown;
-    error?: string;
-    telemetry: SandboxExecutionTelemetry;
-  } | null>(null);
-  const [liveSandboxReport, setLiveSandboxReport] = useState<SandboxReport | null>(null);
-  const [liveBackendCode, setLiveBackendCode] = useState<string>("");
-  const [selectedFile, setSelectedFile] = useState<"backend.mjs" | "manifest.json" | "index.html">("backend.mjs");
+  const [sandboxAction, setSandboxAction] = useState<
+    "health" | "echo_validate" | "export_summary_csv"
+  >("health");
+  const [sandboxRunByKey, setSandboxRunByKey] = useState<Record<string, SandboxRunOutput>>({});
+  const [sandboxReportByKey, setSandboxReportByKey] = useState<Record<string, SandboxReport>>({});
+  const [selectedFile, setSelectedFile] = useState<"backend.mjs" | "manifest.json" | "index.html">(
+    "backend.mjs"
+  );
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  const currentVersion: ProjectVersion | null = useMemo(() => {
+    if (!detail || detail.versions.length === 0) return null;
+    return (
+      detail.versions.find((v) => v.versionNum === selectedVersionNum) || detail.versions[0] || null
+    );
+  }, [detail, selectedVersionNum]);
+
+  const versionScopeKey = useMemo(() => {
+    if (!detail || !currentVersion) return "";
+    return `${detail.project.id}:${currentVersion.versionNum}`;
+  }, [detail, currentVersion]);
+
+  const activeContextRef = useRef<{ slug: string; versionNum: number } | null>(null);
+  useEffect(() => {
+    activeContextRef.current =
+      detail && currentVersion
+        ? { slug: detail.project.slug, versionNum: currentVersion.versionNum }
+        : null;
+  }, [detail, currentVersion]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
   }, []);
 
-  // 读取会话级 BYOK Key（仅存于当前浏览器 sessionStorage，不落服务端数据库）
+  // 非同源隔离 iframe 双向通信代理：
+  // 1. 严格校验 ev.source === previewIframeRef.current.contentWindow + slug/version 白名单；
+  // 2. 仅转发 AtomsDB (kv_get/kv_set/kv_remove) 与 AtomsBackend (sandbox_run) 四项安全 RPC，彻底杜绝生成代码触碰宿主 DOM 或 BYOK 密钥。
   useEffect(() => {
-    try {
-      const saved = sessionStorage.getItem("atoms_byok_gemini_key");
-      if (saved) setByokKey(saved);
-    } catch {
-      // 忽略无痕模式异常
-    }
-  }, []);
+    const onMessage = async (ev: MessageEvent) => {
+      const iframeWin = previewIframeRef.current?.contentWindow;
+      const ctx = activeContextRef.current;
+      if (!iframeWin || ev.source !== iframeWin || !ctx) return;
 
-  // 监听预览沙箱 iframe 上报的运行时 JS 报错
-  useEffect(() => {
-    const onMessage = (ev: MessageEvent) => {
-      if (ev.data && ev.data.type === "ATOMS_PREVIEW_ERROR") {
+      const data = ev.data;
+      if (!data || typeof data !== "object") return;
+      if (data.slug !== ctx.slug || Number(data.version) !== ctx.versionNum) return;
+
+      if (data.type === "ATOMS_PREVIEW_ERROR") {
         setPreviewErrors((prev) => {
           const next = {
-            message: String(ev.data.message || "Runtime Error"),
-            detail: String(ev.data.detail || ""),
+            message: String(data.message || "Runtime Error"),
+            detail: String(data.detail || ""),
           };
           if (prev.some((e) => e.message === next.message)) return prev;
           return [...prev.slice(-4), next];
         });
+        return;
+      }
+
+      if (data.type === "ATOMS_RPC_REQUEST" && typeof data.id === "string") {
+        const reply = (ok: boolean, payload?: unknown, error?: string) => {
+          try {
+            iframeWin.postMessage(
+              { type: "ATOMS_RPC_RESPONSE", id: data.id, ok, payload, error },
+              "*"
+            );
+          } catch {
+            // 忽略已卸载 iframe
+          }
+        };
+
+        try {
+          const slugEncoded = encodeURIComponent(ctx.slug);
+          const args = (data.args && typeof data.args === "object" ? data.args : {}) as Record<
+            string,
+            unknown
+          >;
+
+          if (data.method === "kv_get") {
+            const key = String(args.key || "").trim();
+            const r = await fetch(
+              `/api/apps/${slugEncoded}/kv?key=${encodeURIComponent(key)}`,
+              { cache: "no-store" }
+            );
+            const json = await r.json();
+            if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
+            return reply(true, json);
+          }
+
+          if (data.method === "kv_set") {
+            const r = await fetch(`/api/apps/${slugEncoded}/kv`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ key: args.key, value: args.value }),
+            });
+            const json = await r.json();
+            if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
+            return reply(true, json);
+          }
+
+          if (data.method === "kv_remove") {
+            const key = String(args.key || "").trim();
+            const r = await fetch(
+              `/api/apps/${slugEncoded}/kv?key=${encodeURIComponent(key)}`,
+              { method: "DELETE" }
+            );
+            const json = await r.json();
+            if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
+            return reply(true, json);
+          }
+
+          if (data.method === "sandbox_run") {
+            const r = await fetch(`/api/apps/${slugEncoded}/sandbox/run`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: typeof args.action === "string" ? args.action : "health",
+                payload: args.payload && typeof args.payload === "object" ? args.payload : {},
+                version: ctx.versionNum,
+              }),
+            });
+            const json = await r.json();
+            if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
+            return reply(true, json);
+          }
+
+          reply(false, undefined, "Unsupported sandbox RPC method");
+        } catch (err) {
+          reply(false, undefined, err instanceof Error ? err.message : "RPC proxy error");
+        }
       }
     };
+
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, []);
 
-  // 自动滚动聊天区到底部
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [detail?.messages.length, isGenerating, liveAgents]);
@@ -179,18 +345,8 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     setPreviewErrors([]);
     setShowDiff(false);
     setRunError(null);
-    setSandboxRunOutput(null);
-    setLiveSandboxReport(null);
-    setLiveBackendCode("");
     setShowHistoryDrawer(false);
   }, []);
-
-  const currentVersion: ProjectVersion | null = useMemo(() => {
-    if (!detail || detail.versions.length === 0) return null;
-    return (
-      detail.versions.find((v) => v.versionNum === selectedVersionNum) || detail.versions[0] || null
-    );
-  }, [detail, selectedVersionNum]);
 
   const previousVersion: ProjectVersion | null = useMemo(() => {
     if (!detail || !currentVersion) return null;
@@ -202,9 +358,10 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     return detail.traces.filter((t) => t.versionNum === currentVersion.versionNum);
   }, [detail, currentVersion]);
 
-  // 触发多智能体 SSE 编排流
+  // 触发多智能体 SSE 编排流（含 runId 防串台 + 非正常 EOF 明确提示）
   const runGeneration = useCallback(
-    async (projectId: string, promptText: string) => {
+    async (projectId: string, promptText: string, baseVersion?: number) => {
+      const runId = ++activeRunIdRef.current;
       setIsGenerating(true);
       setRunError(null);
       setStreamingCode("");
@@ -221,8 +378,10 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
         const res = await fetch(`/api/projects/${projectId}/generate`, {
           method: "POST",
           headers,
-          body: JSON.stringify({ prompt: promptText, model }),
+          body: JSON.stringify({ prompt: promptText, model, baseVersion }),
         });
+
+        if (activeRunIdRef.current !== runId) return;
 
         if (!res.ok) {
           let errMsg = `请求失败 (HTTP ${res.status})`;
@@ -246,10 +405,15 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
 
         const decoder = new TextDecoder();
         let buffer = "";
+        let sawTerminalEvent = false;
 
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (activeRunIdRef.current !== runId) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
           buffer += decoder.decode(value, { stream: true });
 
           let sepIdx: number;
@@ -284,7 +448,12 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                   a.role === evt.role
                     ? {
                         ...a,
-                        status: "done",
+                        status:
+                          evt.role === "qa" &&
+                          ((evt.qaReport && !evt.qaReport.passed) ||
+                            (evt.sandboxReport && !evt.sandboxReport.passed))
+                            ? "error"
+                            : "done",
                         label: evt.summary,
                         durationMs: evt.durationMs,
                         inputTokens: evt.inputTokens,
@@ -295,21 +464,34 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                 )
               );
             } else if (evt.type === "run_complete") {
+              sawTerminalEvent = true;
               await loadProject(projectId);
               await refreshProjects();
               setSelectedVersionNum(evt.version.versionNum);
               setRightTab("preview");
               setReloadNonce((n) => n + 1);
-              showToast(`v${evt.version.versionNum} 构建完成并已持久化保存`);
+              showToast(`v${evt.version.versionNum} 已通过发布门禁并持久化上线`);
             } else if (evt.type === "run_error") {
+              sawTerminalEvent = true;
               setRunError(evt.message);
+              await loadProject(projectId);
+              await refreshProjects();
             }
           }
         }
+
+        if (!sawTerminalEvent && activeRunIdRef.current === runId) {
+          setRunError("流式连接在完成前意外中断，请刷新项目查看服务端最新状态。");
+          await loadProject(projectId);
+        }
       } catch (err) {
-        setRunError(err instanceof Error ? err.message : "网络连接异常");
+        if (activeRunIdRef.current === runId) {
+          setRunError(err instanceof Error ? err.message : "网络连接异常");
+        }
       } finally {
-        setIsGenerating(false);
+        if (activeRunIdRef.current === runId) {
+          setIsGenerating(false);
+        }
       }
     },
     [byokKey, model, loadProject, refreshProjects, showToast]
@@ -375,13 +557,13 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
           }
         : prev
     );
-    await runGeneration(detail.project.id, prompt);
+    await runGeneration(detail.project.id, prompt, currentVersion?.versionNum);
   };
 
   const handleAutoFixPreviewErrors = async () => {
     if (!detail || previewErrors.length === 0 || isGenerating) return;
     const errText = previewErrors.map((e) => `${e.message} (${e.detail})`).join("; ");
-    const fixPrompt = `实时预览沙箱捕获到以下运行时报错，请定位原因并彻底修复，同时保持原有交互功能与持久化数据不丢失：${errText}`;
+    const fixPrompt = `实时预览沙箱捕获到以下运行时报错，请定位原因并彻底修复，同时保持原有交互功能、window.AtomsDB 持久化与 window.AtomsBackend 联动不丢失：${errText}`;
     await handleFollowUp(fixPrompt);
   };
 
@@ -398,6 +580,9 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
       setSelectedVersionNum(verNum);
       setReloadNonce((n) => n + 1);
       showToast(`已将线上分享版本切换为 v${verNum}`);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      showToast(err.error || "切换版本失败");
     }
   };
 
@@ -406,6 +591,8 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     const res = await fetch(`/api/projects/${projectId}`, { method: "DELETE" });
     if (res.ok) {
       if (detail?.project.id === projectId) {
+        activeRunIdRef.current++;
+        setIsGenerating(false);
         setDetail(null);
       }
       await refreshProjects();
@@ -440,6 +627,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
   ) => {
     if (!detail || !currentVersion || sandboxRunning) return;
     const action = actionOverride || sandboxAction;
+    const scopeKey = `${detail.project.id}:${currentVersion.versionNum}`;
     setSandboxRunning(true);
     try {
       const res = await fetch(`/api/apps/${encodeURIComponent(detail.project.slug)}/sandbox/run`, {
@@ -454,16 +642,11 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
               : {},
         }),
       });
-      const data = (await res.json()) as {
-        ok: boolean;
-        result: unknown;
-        error?: string;
-        telemetry: SandboxExecutionTelemetry;
-      };
-      setSandboxRunOutput(data);
+      const data = (await res.json()) as SandboxRunOutput;
+      setSandboxRunByKey((prev) => ({ ...prev, [scopeKey]: data }));
       showToast(
         data.ok
-          ? `隔离沙箱执行成功（PID ${data.telemetry.pid} · ${data.telemetry.durationMs}ms）`
+          ? `无网后端沙箱执行成功（PID ${data.telemetry?.pid ?? "-"} · ${data.telemetry?.durationMs ?? 0}ms）`
           : `沙箱返回异常：${data.error || "执行失败"}`
       );
     } catch (err) {
@@ -475,23 +658,22 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
 
   const handleRunSandboxProbe = async () => {
     if (!detail || !currentVersion || sandboxRunning) return;
+    const scopeKey = `${detail.project.id}:${currentVersion.versionNum}`;
     setSandboxRunning(true);
     try {
       const res = await fetch(
         `/api/apps/${encodeURIComponent(detail.project.slug)}/sandbox/probe?v=${currentVersion.versionNum}`,
-        { cache: "no-store" }
+        { method: "POST", cache: "no-store" }
       );
       const data = (await res.json()) as {
         report?: SandboxReport;
-        backendCode?: string;
         error?: string;
       };
       if (res.ok && data.report) {
-        setLiveSandboxReport(data.report);
-        if (data.backendCode) setLiveBackendCode(data.backendCode);
+        setSandboxReportByKey((prev) => ({ ...prev, [scopeKey]: data.report! }));
         const blocked = data.report.securityProbes.filter((p) => p.blocked).length;
         showToast(
-          `安全攻防探针完成：功能${data.report.functionalProbe.passed ? "通过" : "失败"} · ${blocked}/${data.report.securityProbes.length} 项逃逸已拦截`
+          `6 项安全攻防探针完成：功能${data.report.functionalProbe.passed ? "通过" : "失败"} · ${blocked}/${data.report.securityProbes.length} 项逃逸已拦截`
         );
       } else {
         showToast(data.error || "安全探针执行失败");
@@ -508,10 +690,22 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     return `${window.location.origin}/p/${detail.project.slug}`;
   }, [detail]);
 
-  const previewIframeSrc = useMemo(() => {
+  // 构造工作台非同源隔离 srcDoc（无 allow-same-origin，完全独立 opaque origin + postMessage 桥接）
+  const previewSrcDoc = useMemo(() => {
     if (!detail || !currentVersion) return "";
-    return `/p/${detail.project.slug}?v=${currentVersion.versionNum}&t=${reloadNonce}`;
-  }, [detail, currentVersion, reloadNonce]);
+    return injectSandboxBridge(
+      currentVersion.htmlCode,
+      detail.project.slug,
+      currentVersion.versionNum,
+      "embedded"
+    );
+  }, [detail, currentVersion]);
+
+  const currentSandboxRunOutput = versionScopeKey ? sandboxRunByKey[versionScopeKey] || null : null;
+  const currentSandboxReport =
+    (versionScopeKey ? sandboxReportByKey[versionScopeKey] : null) ||
+    currentVersion?.sandboxReport ||
+    null;
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[#070b14] text-slate-100">
@@ -533,7 +727,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
             </div>
             <span className="text-sm font-semibold tracking-tight text-white">Atoms Studio</span>
             <span className="hidden rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 sm:inline-block">
-              Multi-Agent Demo
+              Multi-Agent + Isolated Sandbox
             </span>
           </button>
 
@@ -583,13 +777,19 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                   {detail.versions.map((v) => (
                     <option key={v.versionNum} value={v.versionNum}>
                       v{v.versionNum}
-                      {v.versionNum === detail.project.activeVersion ? " (线上)" : ""}
+                      {v.versionNum === detail.project.activeVersion
+                        ? " (线上)"
+                        : v.qaReport && !v.qaReport.passed
+                        ? " (门禁拦截)"
+                        : ""}
                     </option>
                   ))}
                 </select>
 
                 {selectedVersionNum > 0 &&
-                  selectedVersionNum !== detail.project.activeVersion && (
+                  selectedVersionNum !== detail.project.activeVersion &&
+                  (!currentVersion?.qaReport || currentVersion.qaReport.passed) &&
+                  (!currentVersion?.sandboxReport || currentVersion.sandboxReport.passed) && (
                     <button
                       type="button"
                       onClick={() => handleRollbackVersion(selectedVersionNum)}
@@ -648,7 +848,10 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
 
       {/* 历史项目抽屉 */}
       {showHistoryDrawer && (
-        <div className="fixed inset-0 z-40 flex bg-black/50 backdrop-blur-xs" onClick={() => setShowHistoryDrawer(false)}>
+        <div
+          className="fixed inset-0 z-40 flex bg-black/50 backdrop-blur-xs"
+          onClick={() => setShowHistoryDrawer(false)}
+        >
           <div
             className="flex h-full w-80 flex-col border-r border-slate-800 bg-[#0c1222] shadow-2xl"
             onClick={(e) => e.stopPropagation()}
@@ -666,7 +869,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto p-3 space-y-2">
+            <div className="flex-1 space-y-2 overflow-y-auto p-3">
               {projects.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-slate-800 p-6 text-center text-xs text-slate-500">
                   暂无历史项目，输入你的第一个产品想法开始构建吧。
@@ -688,7 +891,9 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                         <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
                           v{p.activeVersion}
                         </span>
-                        <span>{new Date(p.updatedAt).toLocaleString("zh-CN", { hour12: false })}</span>
+                        <span>
+                          {new Date(p.updatedAt).toLocaleString("zh-CN", { hour12: false })}
+                        </span>
                       </div>
                     </div>
                     <button
@@ -711,20 +916,20 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
       {!detail ? (
         <main className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-10">
           <div className="w-full max-w-3xl space-y-8">
-            <div className="text-center space-y-3">
+            <div className="space-y-3 text-center">
               <div className="inline-flex items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs text-indigo-300">
                 <Bot className="h-3.5 w-3.5" />
-                <span>Emma (PM) · Bob (Architect) · Alex (Engineer) · Iris (QA Harness)</span>
+                <span>Emma (PM) · Bob (Architect) · Alex (Full-Stack) · Iris (QA + Sandbox)</span>
               </div>
               <h1 className="bg-gradient-to-r from-white via-slate-100 to-indigo-300 bg-clip-text text-3xl font-bold tracking-tight text-transparent sm:text-5xl">
                 把一个想法，变成可上线的应用
               </h1>
               <p className="mx-auto max-w-xl text-sm text-slate-400 sm:text-base">
-                无需注册，输入需求即可观察 4 位 AI Agent 实时协同规划、编码、语法门禁校验，并自动接入{" "}
+                无需注册，输入需求即可观察 4 位 AI Agent 实时协同生成前后端多文件工程，经无外网后端隔离容器与 6 项逃逸攻防校验后上线，并自动接入{" "}
                 <code className="rounded bg-slate-800 px-1.5 py-0.5 text-xs text-cyan-300">
                   AtomsDB
                 </code>{" "}
-                服务端持久化与独立分享链接。
+                跨设备持久化与独立分享链接。
               </p>
             </div>
 
@@ -803,7 +1008,9 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
             {/* 最近生成的持久化项目快捷入口 */}
             {projects.length > 0 && (
               <div className="space-y-2.5 pt-2">
-                <div className="text-xs font-medium text-slate-400">最近构建的应用（刷新/跨设备持久保存）</div>
+                <div className="text-xs font-medium text-slate-400">
+                  最近构建的应用（刷新/跨设备持久保存）
+                </div>
                 <div className="flex flex-wrap gap-2">
                   {projects.slice(0, 6).map((p) => (
                     <button
@@ -814,7 +1021,9 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                     >
                       <Layers className="h-3.5 w-3.5 text-indigo-400" />
                       <span className="max-w-[160px] truncate">{p.title}</span>
-                      <span className="font-mono text-[10px] text-slate-500">v{p.activeVersion}</span>
+                      <span className="font-mono text-[10px] text-slate-500">
+                        v{p.activeVersion}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -907,7 +1116,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                   key={m.id}
                   className={`rounded-xl px-3 py-2.5 text-xs leading-relaxed ${
                     m.role === "user"
-                      ? "ml-6 bg-indigo-600/20 text-indigo-100 border border-indigo-500/30"
+                      ? "ml-6 border border-indigo-500/30 bg-indigo-600/20 text-indigo-100"
                       : m.role === "system"
                       ? "border border-rose-500/30 bg-rose-500/10 text-rose-200"
                       : "mr-4 border border-slate-800 bg-slate-900/80 text-slate-200"
@@ -922,7 +1131,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
 
               {runError && (
                 <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
-                  <div className="font-semibold">执行遇到异常</div>
+                  <div className="font-semibold">执行遇到异常 / 门禁拦截</div>
                   <div className="mt-1">{runError}</div>
                 </div>
               )}
@@ -1001,7 +1210,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
             </div>
           </section>
 
-          {/* 右侧：实时沙箱预览 / 源码与 Diff / PRD 与遥测 */}
+          {/* 右侧：非同源隔离预览 / 源码与 Diff / 后端隔离沙箱 / 方案与 QA 遥测 */}
           <section className="flex min-h-0 flex-1 flex-col bg-[#060911]">
             {/* 工作台标签栏 */}
             <div className="flex h-11 shrink-0 items-center justify-between border-b border-slate-800/80 bg-[#0b1020] px-3">
@@ -1032,18 +1241,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setRightTab("sandbox");
-                    if (
-                      detail &&
-                      currentVersion &&
-                      !currentVersion.sandboxReport &&
-                      !liveSandboxReport &&
-                      !sandboxRunning
-                    ) {
-                      handleRunSandboxProbe();
-                    }
-                  }}
+                  onClick={() => setRightTab("sandbox")}
                   className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                     rightTab === "sandbox"
                       ? "bg-indigo-500/20 text-indigo-300"
@@ -1053,7 +1251,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                   <Terminal className="h-3.5 w-3.5" />
                   <span>后端沙箱</span>
                   <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
-                    OS隔离
+                    无网容器
                   </span>
                 </button>
                 <button
@@ -1118,7 +1316,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                         setReloadNonce((n) => n + 1);
                       }}
                       className="rounded-lg border border-slate-800 bg-slate-900 p-1.5 text-slate-400 transition hover:text-white"
-                      title="重新加载预览"
+                      title="重新加载非同源沙箱预览"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
                     </button>
@@ -1182,11 +1380,13 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                         viewport === "mobile" ? "w-[390px] max-w-full" : "w-full"
                       }`}
                     >
+                      {/* 关键安全修复：移除 allow-same-origin，预览页运行在完全独立的 opaque null 源，仅通过受限 postMessage RPC 访问自身应用 KV 与后端沙箱 */}
                       <iframe
-                        key={previewIframeSrc}
-                        src={previewIframeSrc}
+                        ref={previewIframeRef}
+                        key={`${versionScopeKey}:${reloadNonce}`}
+                        srcDoc={previewSrcDoc}
                         title={detail.project.title}
-                        sandbox="allow-scripts allow-forms allow-modals allow-downloads allow-same-origin"
+                        sandbox="allow-scripts allow-forms allow-modals allow-downloads"
                         className="h-full w-full border-0"
                       />
                     </div>
@@ -1233,11 +1433,10 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                       <div>
                         <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
                           <Terminal className="h-4 w-4" />
-                          <span>Node 24 OS 进程级权限隔离沙箱（--permission FS Jail）</span>
+                          <span>独立无网 Docker Sidecar + Node 24 权限监牢后端沙箱</span>
                         </div>
                         <p className="mt-1 text-[11px] text-slate-400">
-                          每次调用派生独立短生命周期 OS 子进程执行生成的 <code className="text-cyan-300">backend.mjs</code>：
-                          只读锁定当前版本工作区 · 禁写宿主机 · 禁派生子进程 · 禁 SSRF 外联 · 彻底剥离宿主机密钥 · 64MB 内存上限 / 3s SIGKILL 超时。
+                          每次执行在独立断网容器（<code className="text-cyan-300">internal: true</code> / <code className="text-cyan-300">read_only</code> / 无 SQLite 卷 / 无宿主密钥 / 256MB·0.5CPU·64PIDs cgroup 限额）内为 <code className="text-cyan-300">backend.mjs</code> 派生一次性 <code className="text-cyan-300">--permission</code> 子进程 + 模块阻断钩子，执行完即销毁临时目录。
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
@@ -1275,37 +1474,39 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                           className="flex items-center gap-1.5 rounded-lg border border-indigo-500/50 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-40"
                         >
                           <ShieldCheck className="h-3.5 w-3.5" />
-                          <span>5 项安全逃逸攻防自测</span>
+                          <span>6 项安全逃逸攻防自测</span>
                         </button>
                       </div>
                     </div>
                   </div>
 
                   {/* 实时函数执行结果回显 */}
-                  {sandboxRunOutput && (
+                  {currentSandboxRunOutput && (
                     <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="font-semibold text-cyan-300">
-                          最近一次隔离进程实跑遥测
+                          v{currentVersion.versionNum} 隔离进程实跑遥测
                         </span>
                         <div className="flex flex-wrap gap-2 font-mono text-[11px]">
                           <span className="rounded bg-slate-800 px-2 py-0.5 text-emerald-300">
-                            PID: {sandboxRunOutput.telemetry.pid}
+                            PID: {currentSandboxRunOutput.telemetry?.pid ?? "-"}
                           </span>
                           <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-300">
-                            耗时: {sandboxRunOutput.telemetry.durationMs}ms
+                            耗时: {currentSandboxRunOutput.telemetry?.durationMs ?? 0}ms
                           </span>
                           <span className="rounded bg-slate-800 px-2 py-0.5 text-indigo-300">
-                            ENV 键数: {sandboxRunOutput.telemetry.envKeysCount}（无宿主密钥）
+                            ENV 键数: {currentSandboxRunOutput.telemetry?.envKeysCount ?? 3}（零宿主密钥）
                           </span>
                           <span className="rounded bg-slate-800 px-2 py-0.5 text-amber-300">
-                            内存上限: {sandboxRunOutput.telemetry.memoryLimitMB}MB
+                            模式: {currentSandboxRunOutput.telemetry?.isolationMode}
                           </span>
                         </div>
                       </div>
                       <pre className="max-h-56 overflow-auto rounded-lg bg-[#070b14] p-3 font-mono text-[11px] text-slate-200">
                         {JSON.stringify(
-                          sandboxRunOutput.ok ? sandboxRunOutput.result : { error: sandboxRunOutput.error },
+                          currentSandboxRunOutput.ok
+                            ? currentSandboxRunOutput.result
+                            : { error: currentSandboxRunOutput.error },
                           null,
                           2
                         )}
@@ -1314,45 +1515,62 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                   )}
 
                   {/* 安全逃逸拦截与功能探针报告 */}
-                  {(liveSandboxReport || currentVersion.sandboxReport) && (() => {
-                    const rep = (liveSandboxReport || currentVersion.sandboxReport)!;
-                    const blockedCount = rep.securityProbes.filter((p) => p.blocked).length;
-                    return (
-                      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
-                            后端沙箱实跑与安全逃逸攻防报告（{blockedCount}/{rep.securityProbes.length} 项逃逸已拦截）
-                          </h3>
-                          <span className="font-mono text-[11px] text-slate-400">
-                            实跑 PID: {rep.functionalProbe.pid} · {rep.functionalProbe.durationMs}ms
-                          </span>
-                        </div>
-                        <div className="grid gap-2 sm:grid-cols-2">
-                          {rep.securityProbes.map((p) => (
-                            <div
-                              key={p.id}
-                              className="flex items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
-                            >
-                              {p.blocked ? (
-                                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                              ) : (
-                                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
-                              )}
-                              <div className="min-w-0">
-                                <div className="font-medium text-slate-200">{p.label}</div>
-                                <div className="truncate font-mono text-[11px] text-slate-400" title={p.evidence}>
-                                  {p.evidence}
+                  {currentSandboxReport ? (
+                    (() => {
+                      const rep = currentSandboxReport;
+                      const blockedCount = rep.securityProbes.filter((p) => p.blocked).length;
+                      return (
+                        <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                              后端沙箱实跑与安全逃逸攻防报告（{blockedCount}/{rep.securityProbes.length} 项逃逸已拦截）
+                            </h3>
+                            <span className="font-mono text-[11px] text-slate-400">
+                              {rep.isolationMode} · PID {rep.functionalProbe.pid} · {rep.functionalProbe.durationMs}ms
+                            </span>
+                          </div>
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            {rep.securityProbes.map((p) => (
+                              <div
+                                key={p.id}
+                                className="flex items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
+                              >
+                                {p.blocked ? (
+                                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                                ) : (
+                                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                                )}
+                                <div className="min-w-0">
+                                  <div className="font-medium text-slate-200">{p.label}</div>
+                                  <div
+                                    className="truncate font-mono text-[11px] text-slate-400"
+                                    title={p.evidence}
+                                  >
+                                    {p.evidence}
+                                  </div>
                                 </div>
                               </div>
-                            </div>
-                          ))}
+                            ))}
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })()}
+                      );
+                    })()
+                  ) : (
+                    <div className="flex items-center justify-between rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-4 text-xs text-slate-400">
+                      <span>该版本尚未记录实时攻防探针报告，点击右侧按钮立即在隔离容器中实测（使用合成状态，不读取用户数据）。</span>
+                      <button
+                        type="button"
+                        disabled={sandboxRunning}
+                        onClick={handleRunSandboxProbe}
+                        className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                      >
+                        立即运行 6 项探针
+                      </button>
+                    </div>
+                  )}
 
                   {/* 多文件工程目录浏览器 */}
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 overflow-hidden">
+                  <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60">
                     <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-3 py-2">
                       <div className="flex items-center gap-1.5 text-xs">
                         {(["backend.mjs", "manifest.json", "index.html"] as const).map((fname) => (
@@ -1377,9 +1595,8 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                     <pre className="max-h-72 overflow-auto bg-[#070b14] p-4 font-mono text-[11px] leading-5 text-slate-200">
                       <code>
                         {selectedFile === "backend.mjs"
-                          ? liveBackendCode ||
-                            currentVersion.backendCode ||
-                            "// 点击上方「5 项安全逃逸攻防自测」自动加载该版本的隔离后端模块源码"
+                          ? currentVersion.backendCode ||
+                            "// 该存量版本使用平台内置标准隔离后端模块（点击上方「执行隔离后端函数」可直接实测）"
                           : selectedFile === "manifest.json"
                           ? JSON.stringify(
                               {
@@ -1387,12 +1604,15 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                                 version: currentVersion.versionNum,
                                 entrypoint: { frontend: "index.html", backend: "backend.mjs" },
                                 sandbox: {
-                                  isolationMode: "node24-os-process-permission-jail",
-                                  memoryLimitMB: 64,
+                                  isolationMode:
+                                    currentSandboxReport?.isolationMode ||
+                                    "docker-internal-net-sidecar+node24-permission-jail",
+                                  v8OldSpaceLimitMB: 64,
+                                  containerCgroupMemoryMB: 256,
                                   timeoutMs: 3000,
                                   fsWriteBlocked: true,
                                   childProcessBlocked: true,
-                                  networkBlocked: true,
+                                  networkIsolated: true,
                                   hostEnvStripped: true,
                                 },
                               },
@@ -1419,11 +1639,9 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                   {currentVersion?.architectureMd && (
                     <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
                       <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-cyan-300">
-                        Bob · 系统架构与 AtomsDB 持久化方案
+                        Bob · 系统架构与 AtomsDB / AtomsBackend 契约设计
                       </h3>
-                      <div className="whitespace-pre-wrap text-xs leading-relaxed text-slate-300">
-                        {currentVersion.architectureMd}
-                      </div>
+                      <SafeMarkdown content={currentVersion.architectureMd} />
                     </div>
                   )}
 
@@ -1513,21 +1731,12 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                 <input
                   type="password"
                   value={byokKey}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setByokKey(val);
-                    try {
-                      if (val.trim()) sessionStorage.setItem("atoms_byok_gemini_key", val.trim());
-                      else sessionStorage.removeItem("atoms_byok_gemini_key");
-                    } catch {
-                      // 忽略无痕模式异常
-                    }
-                  }}
-                  placeholder="AIza...（仅存于当前浏览器会话，不入库）"
+                  onChange={(e) => setByokKey(e.target.value)}
+                  placeholder="AIza...（仅存于当前标签页内存，不写本地存储/数据库）"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-600 focus:border-indigo-500 focus:outline-none"
                 />
                 <p className="mt-1.5 text-[11px] text-slate-500">
-                  服务端内置 Key 已启用 IP 限流与日预算硬熔断保护；如使用自有 Key 则无公共额度限制。
+                  服务端内置 Key 已启用可信 IP 限流与 SQLite 预扣日预算熔断保护；自有 Key 仅驻留当前页面内存，刷新即清空。
                 </p>
               </div>
               <div className="flex justify-end pt-2">
@@ -1611,13 +1820,13 @@ function QaCard({ report }: { report: QAReport }) {
     <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
       <div className="mb-3 flex items-center justify-between">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
-          Iris · 确定性 QA 门禁报告（vm.Script + 安全沙箱）
+          Iris · 确定性 QA 硬发布门禁报告（vm.Script + AtomsDB/Backend 联动）
         </h3>
         <span
           className={`rounded-full px-2.5 py-0.5 font-mono text-xs font-semibold ${
             report.passed
               ? "bg-emerald-500/20 text-emerald-300"
-              : "bg-amber-500/20 text-amber-300"
+              : "bg-rose-500/20 text-rose-300"
           }`}
         >
           {report.score} / 100{report.repaired ? " · 已自动修复" : ""}

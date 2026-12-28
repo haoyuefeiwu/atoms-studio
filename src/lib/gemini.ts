@@ -99,6 +99,10 @@ export async function streamGeminiText(params: {
   let outputTokens = 0;
 
   for await (const event of stream) {
+    if (event.event_type === "error") {
+      const errObj = (event as { error?: { message?: string } }).error;
+      throw new Error(errObj?.message || "Gemini 流式生成返回错误事件");
+    }
     if (event.event_type === "step.delta" && event.delta?.type === "text" && event.delta.text) {
       fullText += event.delta.text;
       params.onDelta(event.delta.text, fullText.length);

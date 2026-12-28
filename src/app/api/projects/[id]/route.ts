@@ -22,10 +22,29 @@ export async function PATCH(
   const { id } = await context.params;
   try {
     const body = (await req.json()) as { activeVersion?: number; title?: string };
-    if (typeof body.activeVersion === "number") {
+    if (body.activeVersion !== undefined) {
+      if (
+        typeof body.activeVersion !== "number" ||
+        !Number.isInteger(body.activeVersion) ||
+        body.activeVersion <= 0
+      ) {
+        return NextResponse.json({ error: "activeVersion 必须是正整数" }, { status: 400 });
+      }
       const target = getVersion(id, body.activeVersion);
       if (!target) {
         return NextResponse.json({ error: `版本 v${body.activeVersion} 不存在` }, { status: 404 });
+      }
+      if (target.qaReport && !target.qaReport.passed) {
+        return NextResponse.json(
+          { error: `版本 v${body.activeVersion} 未通过 QA 门禁，禁止设为线上发布版本` },
+          { status: 400 }
+        );
+      }
+      if (target.sandboxReport && !target.sandboxReport.passed) {
+        return NextResponse.json(
+          { error: `版本 v${body.activeVersion} 未通过后端沙箱校验，禁止设为线上发布版本` },
+          { status: 400 }
+        );
       }
     }
     const updated = updateProjectMeta(id, {

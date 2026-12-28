@@ -1,0 +1,13 @@
+# 独立无网后端沙箱 Sidecar 镜像（仅含极简运行时，不含任何业务代码、密钥或数据库驱动）
+FROM node:24-slim
+
+WORKDIR /sandbox-app
+COPY --chown=node:node sandbox/server.mjs ./server.mjs
+
+ENV NODE_ENV=production
+ENV SANDBOX_PORT=3091
+ENV SANDBOX_WORK_ROOT=/tmp/atoms-sandbox-runs
+
+USER node
+EXPOSE 3091
+CMD ["node", "server.mjs"]

@@ -1,32 +1,27 @@
 import { NextResponse } from "next/server";
-import { checkDailyBudget } from "@/lib/costgate";
-import { listProjects } from "@/lib/db";
-import { DEFAULT_GEMINI_MODEL, resolveApiKey } from "@/lib/gemini";
+import { checkSandboxExecutorHealth } from "@/lib/backend-sandbox";
+import { checkDbHealth } from "@/lib/db";
+import { DEFAULT_GEMINI_MODEL } from "@/lib/gemini";
 
 export const dynamic = "force-dynamic";
 
+// 精简健康探针：仅暴露最小存活信号（不泄露内部报错栈、密钥状态或全局预算消耗）
 export async function GET() {
-  try {
-    const projects = listProjects(5);
-    const budget = checkDailyBudget();
-    const { apiKey } = resolveApiKey();
+  const dbOk = checkDbHealth();
+  const sandbox = await checkSandboxExecutorHealth();
+  const ok = dbOk && sandbox.ok;
 
-    return NextResponse.json({
-      status: "ok",
-      model: DEFAULT_GEMINI_MODEL,
-      serverKeyConfigured: Boolean(apiKey),
-      projectCount: projects.length,
-      dailyBudget: {
-        allowed: budget.allowed,
-        spentMicroUsd: budget.spentMicroUsd,
-        limitMicroUsd: budget.limitMicroUsd,
+  return NextResponse.json(
+    {
+      status: ok ? "ok" : "degraded",
+      db: dbOk ? "ok" : "error",
+      sandbox: {
+        status: sandbox.ok ? "ok" : "error",
+        mode: sandbox.mode,
       },
+      model: DEFAULT_GEMINI_MODEL,
       timestamp: new Date().toISOString(),
-    });
-  } catch (err) {
-    return NextResponse.json(
-      { status: "error", error: err instanceof Error ? err.message : String(err) },
-      { status: 500 }
-    );
-  }
+    },
+    { status: ok ? 200 : 503 }
+  );
 }
