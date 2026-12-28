@@ -6,6 +6,7 @@ import {
   SandboxHttpError,
 } from "@/lib/backend-sandbox";
 import { getProjectBySlug, getVersion, updateVersionSandbox } from "@/lib/db";
+import { isVersionSandboxApproved } from "@/lib/release-gate";
 
 export const dynamic = "force-dynamic";
 
@@ -77,18 +78,22 @@ export async function POST(
     return NextResponse.json({ error: `版本 v${resolved.versionNum} 不存在` }, { status: 404 });
   }
 
-  const backendCode = version.backendCode?.trim() || buildDefaultBackendModule(project.title);
+  const versionAppName = version.prd?.appName || project.title;
+  const backendCode = version.backendCode?.trim() || buildDefaultBackendModule(versionAppName);
 
   try {
     const report = await runSandboxVerification({
       slug: project.slug,
       versionNum: version.versionNum,
-      appName: project.title,
+      appName: versionAppName,
       htmlCode: version.htmlCode,
       backendCode,
     });
 
-    updateVersionSandbox(project.id, version.versionNum, backendCode, report);
+    // 若该版本已通过 v2 发布门禁而本次临时复测异常，绝不覆盖原合格报告导致线上链接突然 403
+    if (report.passed || !isVersionSandboxApproved(version)) {
+      updateVersionSandbox(project.id, version.versionNum, backendCode, report);
+    }
 
     return NextResponse.json({
       slug: project.slug,

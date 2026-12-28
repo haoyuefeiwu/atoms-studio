@@ -94,7 +94,11 @@ export async function POST(
   let body: { action?: unknown; payload?: unknown; version?: unknown } = {};
   if (rawBody.trim()) {
     try {
-      body = JSON.parse(rawBody) as typeof body;
+      const parsed = JSON.parse(rawBody) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return NextResponse.json({ error: "请求体必须是 JSON 对象" }, { status: 400 });
+      }
+      body = parsed as typeof body;
     } catch {
       return NextResponse.json({ error: "请求体不是有效 JSON" }, { status: 400 });
     }

@@ -42,11 +42,16 @@ async function readBoundedText(req: NextRequest, maxBytes: number): Promise<stri
   return new TextDecoder().decode(merged);
 }
 
-async function readBoundedJson(req: NextRequest): Promise<unknown> {
+async function readBoundedJson(req: NextRequest): Promise<Record<string, unknown>> {
   const raw = await readBoundedText(req, MAX_REQUEST_BYTES);
   try {
-    return JSON.parse(raw || "{}");
-  } catch {
+    const parsed = JSON.parse(raw || "{}") as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new AppStorageError("请求体必须是 JSON 对象", 400);
+    }
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof AppStorageError) throw err;
     throw new AppStorageError("请求体不是有效 JSON", 400);
   }
 }

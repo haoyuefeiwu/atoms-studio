@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { deleteProject, getProjectDetail, getVersion, updateProjectMeta } from "@/lib/db";
+import { deleteProject, getProjectById, getProjectDetail, getVersion, updateProjectMeta } from "@/lib/db";
 import { isVersionQaApproved, isVersionSandboxApproved } from "@/lib/release-gate";
+
+const PROTECTED_DEMO_SLUGS = new Set(["saas-mr-7afff725", "canvas-60fps-cfe840f5"]);
 
 export const dynamic = "force-dynamic";
 
@@ -69,6 +71,16 @@ export async function DELETE(
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
+  const existing = getProjectById(id);
+  if (!existing) {
+    return NextResponse.json({ error: "项目不存在" }, { status: 404 });
+  }
+  if (PROTECTED_DEMO_SLUGS.has(existing.slug)) {
+    return NextResponse.json(
+      { error: "预置公共示范项目受只读删除保护，请新建项目体验完整增删流程" },
+      { status: 403 }
+    );
+  }
   const ok = deleteProject(id);
   if (!ok) {
     return NextResponse.json({ error: "项目不存在" }, { status: 404 });

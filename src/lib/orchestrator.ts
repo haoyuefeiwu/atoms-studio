@@ -451,21 +451,14 @@ ${architectureMd}
 
     assertStillOwnerAndWithinBudget("SandboxVerify");
 
-    // 归档不可变版本镜像并在独立无网后端沙箱执行功能契约 + 9 项安全逃逸探针
-    archiveImmutableVersionFiles({
-      slug: project.slug,
-      versionNum,
-      appName: prd.appName,
-      htmlCode,
-      backendCode,
-    });
-
+    // 先在隔离沙箱完成验收（未通过业务契约时先回退至平台内置标准模块再重测），确认最终代码后再归档，确保磁盘镜像与线上执行代码严格一致
     let sandboxReport: SandboxReport = await runSandboxVerification({
       slug: project.slug,
       versionNum,
       appName: prd.appName,
       htmlCode,
       backendCode,
+      skipArchive: true,
     });
     if (!sandboxReport.functionalProbe.passed) {
       backendCode = buildDefaultBackendModule(prd.appName);
@@ -475,8 +468,16 @@ ${architectureMd}
         appName: prd.appName,
         htmlCode,
         backendCode,
+        skipArchive: true,
       });
     }
+    archiveImmutableVersionFiles({
+      slug: project.slug,
+      versionNum,
+      appName: prd.appName,
+      htmlCode,
+      backendCode,
+    });
 
     const engSummary = `生成多文件工程（index.html ${htmlCode.length.toLocaleString()} 字符 + backend.mjs ${backendCode.length.toLocaleString()} 字符${
       repaired ? "，已自动自愈修复" : ""

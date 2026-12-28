@@ -773,8 +773,11 @@ export async function runSandboxVerification(params: {
   appName: string;
   htmlCode: string;
   backendCode: string;
+  skipArchive?: boolean;
 }): Promise<SandboxReport> {
-  const files = archiveImmutableVersionFiles(params);
+  const files = params.skipArchive
+    ? ["index.html", "backend.mjs", "manifest.json"]
+    : archiveImmutableVersionFiles(params);
   const syntheticState = {
     _probe: true,
     sample_items: [{ id: 1, name: "synthetic-probe-item" }],
