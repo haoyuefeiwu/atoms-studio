@@ -76,6 +76,9 @@ function initSchema(db: DatabaseSync): void {
       status TEXT NOT NULL DEFAULT 'idle',
       active_version INTEGER NOT NULL DEFAULT 0,
       kv_rev INTEGER NOT NULL DEFAULT 0,
+      next_version_num INTEGER NOT NULL DEFAULT 1,
+      gen_lease_id TEXT NOT NULL DEFAULT '',
+      gen_lease_expires_at INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -163,6 +166,15 @@ function initSchema(db: DatabaseSync): void {
   );
   if (!pCols.has("kv_rev")) {
     db.exec(`ALTER TABLE projects ADD COLUMN kv_rev INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!pCols.has("next_version_num")) {
+    db.exec(`ALTER TABLE projects ADD COLUMN next_version_num INTEGER NOT NULL DEFAULT 1;`);
+  }
+  if (!pCols.has("gen_lease_id")) {
+    db.exec(`ALTER TABLE projects ADD COLUMN gen_lease_id TEXT NOT NULL DEFAULT '';`);
+  }
+  if (!pCols.has("gen_lease_expires_at")) {
+    db.exec(`ALTER TABLE projects ADD COLUMN gen_lease_expires_at INTEGER NOT NULL DEFAULT 0;`);
   }
 }
 
@@ -300,10 +312,13 @@ export function getProjectBySlug(slug: string): Project | null {
   return row ? mapProject(row) : null;
 }
 
-// 原子抢占项目生成锁并预留唯一递增版本号，彻底杜绝并发生成版本号冲突与工作区覆写竞态
+// 原子抢占带独立租约 ID 的项目生成锁，并单调递增分配版本号（即使租约超时接管也绝不复用旧版本号，彻底隔离僵尸旧任务写操作）
 export function tryReserveGeneration(
-  projectId: string
-): { acquired: true; versionNum: number; project: Project } | { acquired: false; reason: string } {
+  projectId: string,
+  leaseTtlMs = 180_000
+):
+  | { acquired: true; versionNum: number; leaseId: string; project: Project }
+  | { acquired: false; reason: string } {
   const db = getDb();
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -315,10 +330,9 @@ export function tryReserveGeneration(
       return { acquired: false, reason: "项目不存在" };
     }
     const status = String(row.status);
-    const updatedMs = Date.parse(String(row.updated_at || 0));
-    // 超过 3 分钟未收尾的僵尸 generating 状态允许自动接管恢复
-    const isStaleLock = status === "generating" && Date.now() - updatedMs > 180_000;
-    if (status === "generating" && !isStaleLock) {
+    const nowMs = Date.now();
+    const leaseExpiresAt = Number(row.gen_lease_expires_at || 0);
+    if (status === "generating" && leaseExpiresAt > nowMs) {
       db.exec("ROLLBACK");
       return { acquired: false, reason: "该项目正在构建中，请等待当前任务完成后再提交新迭代" };
     }
@@ -326,19 +340,72 @@ export function tryReserveGeneration(
     const vRow = db
       .prepare(`SELECT COALESCE(MAX(version_num), 0) AS max_v FROM versions WHERE project_id = ?`)
       .get(projectId) as Record<string, unknown>;
-    const versionNum = Number(vRow?.max_v || 0) + 1;
+    const maxSavedV = Number(vRow?.max_v || 0);
+    const storedNextV = Number(row.next_version_num || 1);
+    const versionNum = Math.max(storedNextV, maxSavedV + 1);
+    const leaseId = crypto.randomUUID();
 
-    db.prepare(`UPDATE projects SET status = 'generating', updated_at = ? WHERE id = ?`).run(
-      nowISO(),
-      projectId
-    );
+    db.prepare(
+      `UPDATE projects
+       SET status = 'generating',
+           next_version_num = ?,
+           gen_lease_id = ?,
+           gen_lease_expires_at = ?,
+           updated_at = ?
+       WHERE id = ?`
+    ).run(versionNum + 1, leaseId, nowMs + leaseTtlMs, nowISO(), projectId);
     db.exec("COMMIT");
 
     return {
       acquired: true,
       versionNum,
+      leaseId,
       project: getProjectById(projectId)!,
     };
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // 忽略回滚异常
+    }
+    throw err;
+  }
+}
+
+export function isGenerationLeaseActive(projectId: string, leaseId: string): boolean {
+  const db = getDb();
+  const row = db
+    .prepare(`SELECT gen_lease_id FROM projects WHERE id = ?`)
+    .get(projectId) as { gen_lease_id?: string } | undefined;
+  return Boolean(row && row.gen_lease_id === leaseId);
+}
+
+// 仅当租约 ID 仍匹配时才更新项目发布状态并释放租约（彻底阻断超时僵尸任务覆写新任务状态）
+export function finalizeGenerationLease(
+  projectId: string,
+  leaseId: string,
+  patch: Partial<Pick<Project, "title" | "status" | "activeVersion">>
+): Project | null {
+  const db = getDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const row = db
+      .prepare(`SELECT * FROM projects WHERE id = ?`)
+      .get(projectId) as Record<string, unknown> | undefined;
+    if (!row || String(row.gen_lease_id || "") !== leaseId) {
+      db.exec("ROLLBACK");
+      return null;
+    }
+    const title = patch.title ?? String(row.title);
+    const status = patch.status ?? String(row.status);
+    const activeVersion = patch.activeVersion ?? Number(row.active_version || 0);
+    db.prepare(
+      `UPDATE projects
+       SET title = ?, status = ?, active_version = ?, gen_lease_id = '', gen_lease_expires_at = 0, updated_at = ?
+       WHERE id = ? AND gen_lease_id = ?`
+    ).run(title, status, activeVersion, nowISO(), projectId, leaseId);
+    db.exec("COMMIT");
+    return getProjectById(projectId);
   } catch (err) {
     try {
       db.exec("ROLLBACK");
@@ -648,7 +715,8 @@ export function commitSandboxStateChanges(
 
   const serializedEntries: Array<[string, string]> = [];
   for (const [k, v] of entries) {
-    const serialized = typeof v === "string" ? v : JSON.stringify(v ?? null);
+    // 统一使用 typed wrapper { __atoms_v: 1, data }，确保字符串 "123" 与数字 123 往返类型严格一致
+    const serialized = JSON.stringify({ __atoms_v: 1, data: v ?? null });
     validateKVEntry(k, serialized);
     serializedEntries.push([k, serialized]);
   }

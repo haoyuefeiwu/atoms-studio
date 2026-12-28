@@ -6,11 +6,12 @@ import {
 import { type BudgetReservation, estimateCostMicroUsd } from "./costgate";
 import {
   addMessage,
+  finalizeGenerationLease,
   getProjectById,
   getVersion,
+  isGenerationLeaseActive,
   saveAgentTrace,
   saveVersion,
-  updateProjectMeta,
 } from "./db";
 import { callGeminiText, sanitizeModel, streamGeminiText } from "./gemini";
 import { extractHtmlFromModelOutput, runQAHarness } from "./qa-harness";
@@ -78,6 +79,7 @@ function extractJsFromModelOutput(raw: string): string {
 export async function runMultiAgentPipeline(params: {
   projectId: string;
   versionNum: number;
+  leaseId: string;
   previousStatus: Project["status"];
   baseVersionNum?: number;
   userPrompt: string;
@@ -103,6 +105,21 @@ export async function runMultiAgentPipeline(params: {
   let totalOutputTokens = 0;
   let totalCostMicroUsd = 0;
   const savedTraces: AgentTrace[] = [];
+
+  const assertStillOwnerAndWithinBudget = (stageLabel: string) => {
+    if (!isGenerationLeaseActive(project.id, params.leaseId)) {
+      throw new Error(`生成租约已失效或被新任务接管，已中止旧任务（阶段：${stageLabel}）`);
+    }
+    if (
+      !params.isByok &&
+      params.budgetReservation &&
+      totalCostMicroUsd >= params.budgetReservation.maxRunSpendMicroUsd
+    ) {
+      throw new Error(
+        `已触发单日公共预算硬上限（阶段：${stageLabel}），请填入自有 Gemini API Key 继续使用`
+      );
+    }
+  };
 
   try {
     addMessage(project.id, "user", params.userPrompt);
@@ -184,6 +201,7 @@ export async function runMultiAgentPipeline(params: {
     // =========================================================================
     // Stage 2: Bob (System Architect) — 架构、前后端沙箱契约与持久化设计
     // =========================================================================
+    assertStillOwnerAndWithinBudget("Architect");
     params.emit({
       type: "agent_start",
       role: "architect",
@@ -244,6 +262,7 @@ export async function runMultiAgentPipeline(params: {
     // =========================================================================
     // Stage 3: Alex (Full-Stack Engineer) — 流式生成前端 + 隔离后端模块
     // =========================================================================
+    assertStillOwnerAndWithinBudget("Engineer");
     params.emit({
       type: "agent_start",
       role: "engineer",
@@ -305,9 +324,14 @@ ${architectureMd}
     let engIn = engRes.usage.inputTokens;
     let engOut = engRes.usage.outputTokens;
     let engCost = estimateCostMicroUsd(model, engIn, engOut);
+    // 立即累计已消耗成本，确保任何后续阶段报错都不会漏记已发生的 Token 支出
+    totalInputTokens += engIn;
+    totalOutputTokens += engOut;
+    totalCostMicroUsd += engCost;
 
     // 同步生成该应用专属的隔离后端服务模块 backend.mjs（运行于独立无网 Docker Sidecar + Node 24 权限监牢）
     let backendCode = buildDefaultBackendModule(prd.appName);
+    assertStillOwnerAndWithinBudget("BackendModule");
     try {
       const beRes = await callGeminiText({
         apiKey: params.apiKey,
@@ -325,21 +349,25 @@ ${architectureMd}
       if (extractedBe.includes("export async function handle")) {
         backendCode = extractedBe;
       }
+      const beCost = estimateCostMicroUsd(model, beRes.usage.inputTokens, beRes.usage.outputTokens);
       engIn += beRes.usage.inputTokens;
       engOut += beRes.usage.outputTokens;
-      engCost += estimateCostMicroUsd(model, beRes.usage.inputTokens, beRes.usage.outputTokens);
+      engCost += beCost;
+      totalInputTokens += beRes.usage.inputTokens;
+      totalOutputTokens += beRes.usage.outputTokens;
+      totalCostMicroUsd += beCost;
     } catch {
       // 安全降级为内置标准隔离后端模块
     }
 
     // =========================================================================
-    // Stage 4: Iris (QA 硬发布门禁 + 真实无网后端沙箱 6 项安全逃逸攻防自测)
+    // Stage 4: Iris (QA 硬发布门禁 + 真实无网后端沙箱 9 项安全逃逸攻防自测)
     // =========================================================================
     params.emit({
       type: "agent_start",
       role: "qa",
       name: "Iris · QA 门禁官",
-      label: "执行前端语法/持久化/后端联动校验 + 启动独立无网后端沙箱 6 项安全逃逸拦截验证...",
+      label: "执行前端语法/持久化/后端联动校验 + 启动独立无网后端沙箱 9 项安全逃逸拦截验证...",
     });
 
     const qaStart = Date.now();
@@ -347,20 +375,25 @@ ${architectureMd}
     let repaired = false;
 
     if (!qaReport.passed) {
+      assertStillOwnerAndWithinBudget("QARepair");
       const fixRes = await callGeminiText({
         apiKey: params.apiKey,
         model,
         temperature: 0.2,
         systemInstruction:
-          "你是资深全栈修复专家 Alex。下面是一份未通过 QA 硬门禁的 HTML5 应用，请精准修复列出的所有问题（确保包含完整 HTML5 结构、交互事件、window.AtomsDB.get/set、window.AtomsBackend.invoke 且零 JS 语法错误与零安全越权），直接输出完整可运行的 <!DOCTYPE html> ... </html>。",
+          "你是资深全栈修复专家 Alex。下面是一份未通过 QA 硬门禁的 HTML5 应用，请精准修复列出的所有问题（确保包含完整 HTML5 结构、交互事件、window.AtomsDB.get 与 set 读写、window.AtomsBackend.invoke 且零 JS 语法错误与零安全越权），直接输出完整可运行的 <!DOCTYPE html> ... </html>。",
         input: `QA 门禁报错清单：\n- ${qaReport.errors.join("\n- ")}\n\n待修复源码：\n${htmlCode}`,
       });
 
       const fixedHtml = extractHtmlFromModelOutput(fixRes.text);
       const recheck = runQAHarness(fixedHtml, true);
+      const fixCost = estimateCostMicroUsd(model, fixRes.usage.inputTokens, fixRes.usage.outputTokens);
       engIn += fixRes.usage.inputTokens;
       engOut += fixRes.usage.outputTokens;
-      engCost += estimateCostMicroUsd(model, fixRes.usage.inputTokens, fixRes.usage.outputTokens);
+      engCost += fixCost;
+      totalInputTokens += fixRes.usage.inputTokens;
+      totalOutputTokens += fixRes.usage.outputTokens;
+      totalCostMicroUsd += fixCost;
       engMs = Date.now() - engStart;
 
       if (recheck.score >= qaReport.score) {
@@ -370,7 +403,9 @@ ${architectureMd}
       }
     }
 
-    // 归档不可变版本镜像并在独立无网后端沙箱执行功能 + 6 项安全逃逸探针
+    assertStillOwnerAndWithinBudget("SandboxVerify");
+
+    // 归档不可变版本镜像并在独立无网后端沙箱执行功能契约 + 9 项安全逃逸探针
     archiveImmutableVersionFiles({
       slug: project.slug,
       versionNum,
@@ -396,10 +431,6 @@ ${architectureMd}
         backendCode,
       });
     }
-
-    totalInputTokens += engIn;
-    totalOutputTokens += engOut;
-    totalCostMicroUsd += engCost;
 
     const engSummary = `生成多文件工程（index.html ${htmlCode.length.toLocaleString()} 字符 + backend.mjs ${backendCode.length.toLocaleString()} 字符${
       repaired ? "，已自动自愈修复" : ""
@@ -470,6 +501,10 @@ ${architectureMd}
         : `v${versionNum} 初始发布：${prd.appName} — ${prd.tagline}`
       : `v${versionNum} 门禁拦截（未升为线上版本）：${qaReport.errors.slice(0, 2).join("; ") || "沙箱校验未通过"}`;
 
+    if (!isGenerationLeaseActive(project.id, params.leaseId)) {
+      throw new Error("生成租约已失效，已放弃发布覆盖以防止旧任务污染状态");
+    }
+
     const version = saveVersion({
       projectId: project.id,
       versionNum,
@@ -488,10 +523,10 @@ ${architectureMd}
     });
 
     if (!releaseApproved) {
-      // 硬发布门禁：拒绝覆盖线上 activeVersion，保留上一个已验证可用版本
+      // 硬发布门禁：拒绝覆盖线上 activeVersion，仅在租约仍匹配时释放锁并保留上一个已验证可用版本
       const safeActiveVer = project.activeVersion;
       const fallbackStatus = safeActiveVer > 0 ? "ready" : "error";
-      updateProjectMeta(project.id, {
+      finalizeGenerationLease(project.id, params.leaseId, {
         status: fallbackStatus,
         activeVersion: safeActiveVer,
       });
@@ -506,11 +541,14 @@ ${architectureMd}
       throw new Error(gateReason);
     }
 
-    const updatedProject = updateProjectMeta(project.id, {
+    const updatedProject = finalizeGenerationLease(project.id, params.leaseId, {
       title: prd.appName || project.title,
       status: "ready",
       activeVersion: versionNum,
-    })!;
+    });
+    if (!updatedProject) {
+      throw new Error("生成租约在发布瞬间已失效，已安全中止覆盖");
+    }
 
     addMessage(
       project.id,
@@ -533,12 +571,16 @@ ${architectureMd}
     return { project: updatedProject, version, traces: savedTraces };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    // 若尚未被发布门禁逻辑恢复状态，则安全恢复（保留既有线上版本）
-    const latest = getProjectById(project.id);
-    if (latest && latest.status === "generating") {
-      updateProjectMeta(project.id, {
-        status: latest.activeVersion > 0 ? "ready" : params.previousStatus === "idle" ? "error" : params.previousStatus,
-      });
+    // 仅当本任务仍持有有效租约时才恢复状态，彻底防止超时僵尸任务覆写新任务
+    if (isGenerationLeaseActive(project.id, params.leaseId)) {
+      const latest = getProjectById(project.id);
+      const safeStatus =
+        latest && latest.activeVersion > 0
+          ? "ready"
+          : params.previousStatus === "idle"
+          ? "error"
+          : params.previousStatus;
+      finalizeGenerationLease(project.id, params.leaseId, { status: safeStatus });
       addMessage(project.id, "system", `生成中断：${message}`, "System");
       params.emit({ type: "run_error", message });
     }

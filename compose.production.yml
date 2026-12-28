@@ -47,6 +47,7 @@ services:
       PORT: "3090"
       HOSTNAME: "0.0.0.0"
       DATA_DIR: /app/data
+      TRUST_PROXY_HEADERS: "cloudflare"
       SANDBOX_EXECUTOR_URL: "http://sandbox:3091"
       SANDBOX_INTERNAL_TOKEN: "${SANDBOX_INTERNAL_TOKEN:?SANDBOX_INTERNAL_TOKEN must be set}"
     ports:

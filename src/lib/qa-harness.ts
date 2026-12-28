@@ -58,22 +58,24 @@ export function runQAHarness(html: string, repaired = false): QAReport {
     errors.push("App lacks interactive controls or event listeners.");
   }
 
-  // 3. 跨设备服务端持久化接线检查（必须接入 window.AtomsDB，仅 localStorage 不够）
-  const hasAtomsDb = /\bAtomsDB\s*\.\s*(get|set)\b/.test(html);
+  // 3. 跨设备服务端持久化接线检查（必须同时包含 window.AtomsDB.get 与 set 读写闭环）
+  const hasAtomsDbGet = /\bAtomsDB\s*\.\s*get\s*\(/.test(html);
+  const hasAtomsDbSet = /\bAtomsDB\s*\.\s*set\s*\(/.test(html);
+  const hasAtomsDb = hasAtomsDbGet && hasAtomsDbSet;
   checks.push({
     id: "persistence_hook",
-    label: "跨设备持久化接线（window.AtomsDB）",
+    label: "跨设备持久化读写闭环（window.AtomsDB.get + set）",
     passed: hasAtomsDb,
     detail: hasAtomsDb
-      ? "已接入 window.AtomsDB 服务端持久化读写，支持跨刷新与跨设备同步"
-      : "未检测到 window.AtomsDB.get/set 服务端持久化调用",
+      ? "已接入 window.AtomsDB.get/set 完整服务端持久化读写闭环"
+      : "未同时检测到 window.AtomsDB.get() 与 window.AtomsDB.set() 读写调用",
   });
   if (!hasAtomsDb) {
-    errors.push("App must persist user data via window.AtomsDB.get/set.");
+    errors.push("App must both read and write persisted state via window.AtomsDB.get(...) and window.AtomsDB.set(...).");
   }
 
-  // 4. 前后端隔离沙箱联动检查（确认前端真实调用 window.AtomsBackend.invoke）
-  const hasAtomsBackend = /\bAtomsBackend\s*\.\s*invoke\b/.test(html);
+  // 4. 前后端隔离沙箱联动检查（确认前端真实调用 window.AtomsBackend.invoke(...)）
+  const hasAtomsBackend = /\bAtomsBackend\s*\.\s*invoke\s*\(/.test(html);
   checks.push({
     id: "backend_sandbox_hook",
     label: "隔离后端沙箱联动（window.AtomsBackend）",

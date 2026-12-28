@@ -5,7 +5,7 @@ import {
   extractTrustedClientIp,
   reserveServerDailyBudget,
 } from "@/lib/costgate";
-import { getProjectById, tryReserveGeneration, updateProjectMeta } from "@/lib/db";
+import { finalizeGenerationLease, getProjectById, tryReserveGeneration } from "@/lib/db";
 import { resolveApiKey } from "@/lib/gemini";
 import { runMultiAgentPipeline } from "@/lib/orchestrator";
 import type { SSEEvent } from "@/lib/types";
@@ -75,7 +75,7 @@ export async function POST(
   if (!isByok) {
     const budget = reserveServerDailyBudget();
     if (!budget.allowed) {
-      updateProjectMeta(id, { status: prevStatus });
+      finalizeGenerationLease(id, reservation.leaseId, { status: prevStatus });
       return NextResponse.json(
         {
           error:
@@ -107,6 +107,7 @@ export async function POST(
         await runMultiAgentPipeline({
           projectId: id,
           versionNum: reservation.versionNum,
+          leaseId: reservation.leaseId,
           previousStatus: prevStatus,
           baseVersionNum,
           userPrompt: prompt,

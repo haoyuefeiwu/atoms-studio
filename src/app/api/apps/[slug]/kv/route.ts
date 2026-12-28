@@ -12,15 +12,38 @@ export const dynamic = "force-dynamic";
 
 const MAX_REQUEST_BYTES = 128 * 1024;
 
-async function readBoundedJson(req: NextRequest): Promise<unknown> {
+// 流式按字节上限读取请求体，避免无 Content-Length 的分块大包撑爆内存
+async function readBoundedText(req: NextRequest, maxBytes: number): Promise<string> {
   const contentLen = Number(req.headers.get("content-length") || 0);
-  if (contentLen > MAX_REQUEST_BYTES) {
+  if (contentLen > maxBytes) {
     throw new AppStorageError("请求体超过 128 KB 上限", 413);
   }
-  const raw = await req.text();
-  if (Buffer.byteLength(raw, "utf8") > MAX_REQUEST_BYTES) {
-    throw new AppStorageError("请求体超过 128 KB 上限", 413);
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new AppStorageError("请求体超过 128 KB 上限", 413);
+    }
+    chunks.push(value);
   }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+async function readBoundedJson(req: NextRequest): Promise<unknown> {
+  const raw = await readBoundedText(req, MAX_REQUEST_BYTES);
   try {
     return JSON.parse(raw || "{}");
   } catch {

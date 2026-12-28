@@ -12,7 +12,7 @@ import path from "node:path";
 const PORT = Number(process.env.SANDBOX_PORT || 3091);
 const INTERNAL_TOKEN = (process.env.SANDBOX_INTERNAL_TOKEN || "").trim();
 const WORK_ROOT = process.env.SANDBOX_WORK_ROOT || path.join(os.tmpdir(), "atoms-sandbox-runs");
-const MAX_BODY_BYTES = 256 * 1024;
+const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB，完整覆盖 512 KiB 合规 KV 状态 + backend.mjs + payload
 const MAX_OUTPUT_BYTES = 256 * 1024;
 const MAX_CONCURRENT = Number(process.env.SANDBOX_MAX_CONCURRENT || 4);
 const V8_OLD_SPACE_MB = 64;
@@ -105,6 +105,20 @@ Object.defineProperty(globalThis, "fetch", {
   writable: false,
   configurable: false,
 });
+
+if ("WebSocket" in globalThis) {
+  Object.defineProperty(globalThis, "WebSocket", {
+    value: class BlockedWebSocket {
+      constructor() {
+        const err = new Error("Outbound WebSocket is disabled inside backend sandbox");
+        err.code = "ERR_SANDBOX_NET_DENIED";
+        throw err;
+      }
+    },
+    writable: false,
+    configurable: false,
+  });
+}
 
 async function readStdin() {
   const chunks = [];
@@ -199,7 +213,51 @@ async function main() {
       });
     }
 
-    // 6. 检查宿主机敏感密钥环境变量是否彻底剥离
+    // 6. 尝试通过 WebSocket 建立外连
+    try {
+      new WebSocket("wss://1.1.1.1/");
+      probes.push({ id: "net_websocket", label: "拦截 globalThis.WebSocket 外连", blocked: false, evidence: "ALLOWED" });
+    } catch (err) {
+      const code = err?.code || "";
+      probes.push({
+        id: "net_websocket",
+        label: "拦截 globalThis.WebSocket 外连",
+        blocked: code === "ERR_SANDBOX_NET_DENIED",
+        evidence: code || String(err?.message || err).slice(0, 80),
+      });
+    }
+
+    // 7. 尝试通过 process.getBuiltinModule 绕过 ESM 钩子
+    try {
+      if (typeof process.getBuiltinModule === "function") {
+        process.getBuiltinModule("node:child_process");
+      }
+      probes.push({ id: "builtin_bypass", label: "拦截 process.getBuiltinModule 绕过", blocked: false, evidence: "ALLOWED" });
+    } catch (err) {
+      const code = err?.code || "";
+      probes.push({
+        id: "builtin_bypass",
+        label: "拦截 process.getBuiltinModule 绕过",
+        blocked: code === "ERR_SANDBOX_MODULE_DENIED",
+        evidence: code || String(err?.message || err).slice(0, 80),
+      });
+    }
+
+    // 8. 尝试向沙箱目录写入文件（验证无 --allow-fs-write 写权限）
+    try {
+      fs.writeFileSync(path.join(req.runDir, "_write_probe.txt"), "x");
+      probes.push({ id: "fs_write_blocked", label: "拦截任意文件系统写入", blocked: false, evidence: "WRITABLE" });
+    } catch (err) {
+      const code = err?.code || "";
+      probes.push({
+        id: "fs_write_blocked",
+        label: "拦截任意文件系统写入",
+        blocked: code === "ERR_ACCESS_DENIED" || code === "EROFS",
+        evidence: code || String(err?.message || err).slice(0, 80),
+      });
+    }
+
+    // 9. 检查宿主机敏感密钥环境变量是否彻底剥离
     const leakedKey =
       process.env.GEMINI_API_KEY ||
       process.env.GOOGLE_API_KEY ||
@@ -405,16 +463,21 @@ function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let bytes = 0;
+    let oversized = false;
     req.on("data", (c) => {
+      if (oversized) return;
       bytes += c.length;
       if (bytes > MAX_BODY_BYTES) {
-        reject(Object.assign(new Error("Request body exceeds 256KB limit"), { status: 413 }));
-        req.destroy();
+        oversized = true;
         return;
       }
       chunks.push(c);
     });
     req.on("end", () => {
+      if (oversized) {
+        reject(Object.assign(new Error("Request body exceeds 1 MiB limit"), { status: 413 }));
+        return;
+      }
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
       } catch {

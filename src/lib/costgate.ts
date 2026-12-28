@@ -1,10 +1,10 @@
 import { reserveDailyBudgetInDb, settleDailyBudgetInDb } from "./db.ts";
 
-// 定点整数 Micro-USD 成本计量 + 滑动窗口 IP 限流 + SQLite 持久化预扣式日预算熔断
+// 定点整数 Micro-USD 成本计量 + 可信边界 IP 限流 + SQLite 持久化预扣式日预算熔断
 // 约定：1 USD = 1,000,000 micro-USD，避免浮点数累计精度漂移与并发超支
 
 export const MICRO_USD_PER_USD = 1_000_000;
-export const DEFAULT_RUN_RESERVATION_MICRO_USD = 80_000; // 单次生成预扣 $0.08，结束后按真实用量精准多退少补
+export const DEFAULT_RUN_RESERVATION_MICRO_USD = 80_000; // 单次生成预扣 $0.08，阶段间强制不超过剩余日额度
 
 interface ModelRate {
   inputMicroPer1M: number;
@@ -34,21 +34,19 @@ export function formatMicroUsd(microUsd: number): string {
   return `$${usd.toFixed(4)}`;
 }
 
-// 优先信任 Cloudflare / Caddy 入口代理写入的来源 IP，避免伪造首个 x-forwarded-for 绕过限流
+// 严格按部署声明的可信代理模式（TRUST_PROXY_HEADERS=cloudflare|caddy|none）提取来源 IP，拒绝信任未清洗的客户端请求头
 export function extractTrustedClientIp(headers: Headers): string {
-  const cfIp = headers.get("cf-connecting-ip")?.trim();
-  if (cfIp) return cfIp;
-  const realIp = headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  const xff = headers.get("x-forwarded-for");
-  if (xff) {
-    const parts = xff
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (parts.length > 0) return parts[parts.length - 1];
+  const trustMode = (process.env.TRUST_PROXY_HEADERS || "cloudflare").trim().toLowerCase();
+  if (trustMode === "cloudflare") {
+    const cfIp = headers.get("cf-connecting-ip")?.trim();
+    if (cfIp) return cfIp;
+    const realIp = headers.get("x-real-ip")?.trim();
+    if (realIp) return realIp;
+  } else if (trustMode === "caddy") {
+    const realIp = headers.get("x-real-ip")?.trim();
+    if (realIp) return realIp;
   }
-  return "local";
+  return "direct-untrusted";
 }
 
 const ipWindowMap = new Map<string, number[]>();
@@ -77,11 +75,12 @@ export function checkRateLimit(
 export interface BudgetReservation {
   dayKey: string;
   reservedMicroUsd: number;
+  maxRunSpendMicroUsd: number;
   settle: (actualSpentMicroUsd: number) => void;
   release: () => void;
 }
 
-// 启动前在 SQLite 中原子预留预算，确保并发请求或中途报错都不会超支漏记
+// 启动前在 SQLite 中原子预留预算，并计算单次运行硬上限（<= 剩余日限额），在多阶段调用间实时守门防超支
 export function reserveServerDailyBudget(
   estimatedMicroUsd = DEFAULT_RUN_RESERVATION_MICRO_USD
 ): { allowed: true; reservation: BudgetReservation } | { allowed: false } {
@@ -94,12 +93,19 @@ export function reserveServerDailyBudget(
     return { allowed: false };
   }
 
+  // 本次流水线最大允许累计花费不超过剩余日预算（含本次预扣额）
+  const maxRunSpendMicroUsd = Math.max(
+    estimatedMicroUsd,
+    limitMicroUsd - res.spentMicroUsd - (res.reservedMicroUsd - estimatedMicroUsd)
+  );
+
   let closed = false;
   return {
     allowed: true,
     reservation: {
       dayKey,
       reservedMicroUsd: estimatedMicroUsd,
+      maxRunSpendMicroUsd,
       settle(actualSpentMicroUsd: number) {
         if (closed) return;
         closed = true;

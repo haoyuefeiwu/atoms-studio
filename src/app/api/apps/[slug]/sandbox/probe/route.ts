@@ -3,6 +3,7 @@ import {
   buildDefaultBackendModule,
   runSandboxVerification,
   SandboxBusyError,
+  SandboxHttpError,
 } from "@/lib/backend-sandbox";
 import { getProjectBySlug, getVersion, updateVersionSandbox } from "@/lib/db";
 
@@ -97,6 +98,9 @@ export async function POST(
   } catch (err) {
     if (err instanceof SandboxBusyError) {
       return NextResponse.json({ error: err.message }, { status: 429 });
+    }
+    if (err instanceof SandboxHttpError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
     }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "沙箱探针执行失败" },

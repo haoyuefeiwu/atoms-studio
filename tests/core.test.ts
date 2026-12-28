@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   buildDefaultBackendModule,
+  checkSandboxExecutorHealth,
   executeInBackendSandbox,
   runSandboxVerification,
 } from "../src/lib/backend-sandbox.ts";
@@ -20,8 +21,10 @@ import {
   commitSandboxStateChanges,
   createProject,
   deleteAppKV,
+  finalizeGenerationLease,
   getAppKVKey,
   getProjectDetail,
+  isGenerationLeaseActive,
   listAppKVWithRev,
   MAX_KV_VALUE_BYTES,
   resetDbForTests,
@@ -33,19 +36,37 @@ import {
 import { extractHtmlFromModelOutput, runQAHarness } from "../src/lib/qa-harness.ts";
 import { injectSandboxBridge } from "../src/lib/sandbox-bridge.ts";
 
-test("SQLite 持久化：严格 KV 配额、乐观锁并发防覆盖、生成锁与预扣预算闭环", () => {
+test("SQLite 持久化：严格 KV 配额、乐观锁并发防覆盖、租约接管不复用版本号与类型往返一致", () => {
   resetDbForTests(":memory:");
   const p = createProject("构建一个个人预算记账应用", "预算管家");
   assert.ok(p.id.startsWith("prj_"));
   assert.equal(p.activeVersion, 0);
 
   // 原子抢占生成锁防并发覆写
-  const lock1 = tryReserveGeneration(p.id);
+  const lock1 = tryReserveGeneration(p.id, 10);
   assert.equal(lock1.acquired, true);
-  if (lock1.acquired) assert.equal(lock1.versionNum, 1);
+  if (!lock1.acquired) throw new Error("expected lock1");
+  assert.equal(lock1.versionNum, 1);
 
-  const lock2 = tryReserveGeneration(p.id);
+  const lock2 = tryReserveGeneration(p.id, 10_000);
   assert.equal(lock2.acquired, false);
+
+  // 即使租约过期后被新任务接管，也绝不复用旧版本号 v1，且旧租约无法再覆写项目状态
+  const lock3 = tryReserveGeneration(p.id, -1); // 先让现有租约自然失效需等待，下面直接用 0ms TTL 验证
+  if (!lock3.acquired) {
+    // 强制推进：先释放再测 0ms TTL 立即过期接管
+    finalizeGenerationLease(p.id, lock1.leaseId, { status: "idle" });
+  }
+  const staleOwner = tryReserveGeneration(p.id, -1000);
+  assert.equal(staleOwner.acquired, true);
+  if (!staleOwner.acquired) throw new Error("expected staleOwner");
+  const takeOver = tryReserveGeneration(p.id, 60_000);
+  assert.equal(takeOver.acquired, true);
+  if (!takeOver.acquired) throw new Error("expected takeOver");
+  assert.ok(takeOver.versionNum > staleOwner.versionNum, "接管后版本号必须单调递增不得复用");
+  assert.equal(isGenerationLeaseActive(p.id, staleOwner.leaseId), false);
+  assert.equal(finalizeGenerationLease(p.id, staleOwner.leaseId, { status: "error" }), null);
+  assert.ok(finalizeGenerationLease(p.id, takeOver.leaseId, { status: "idle" }));
 
   addMessage(p.id, "user", "构建一个个人预算记账应用");
   const v1 = saveVersion({
@@ -66,12 +87,12 @@ test("SQLite 持久化：严格 KV 配额、乐观锁并发防覆盖、生成锁
   assert.equal(v1.versionNum, 1);
 
   updateProjectMeta(p.id, { activeVersion: 1, status: "ready" });
-  const rev1 = setAppKV(p.id, "budget", JSON.stringify({ limit: 5000, spent: 1200 }));
+  const rev1 = setAppKV(p.id, "budget", JSON.stringify({ __atoms_v: 1, data: { limit: 5000 } }));
   assert.equal(rev1, 1);
 
   const single = getAppKVKey(p.id, "budget");
   assert.equal(single.found, true);
-  assert.equal(JSON.parse(single.value!).limit, 5000);
+  assert.equal(JSON.parse(single.value!).data.limit, 5000);
 
   // 超限大值拒绝静默截断，必须抛 413 AppStorageError
   assert.throws(
@@ -79,15 +100,19 @@ test("SQLite 持久化：严格 KV 配额、乐观锁并发防覆盖、生成锁
     (err: unknown) => err instanceof AppStorageError && err.status === 413
   );
 
-  // 乐观锁 kv_rev 校验：并发发生写冲突时拒绝覆盖
+  // 乐观锁 kv_rev 校验 + 字符串 "123" 往返类型严格保持 string
   const snap = listAppKVWithRev(p.id);
   setAppKV(p.id, "concurrent_key", '"updated"');
   const staleCommit = commitSandboxStateChanges(p.id, snap.rev, { _sandbox_logs: [{ note: "stale" }] });
   assert.equal(staleCommit.committed, false);
 
   const freshSnap = listAppKVWithRev(p.id);
-  const okCommit = commitSandboxStateChanges(p.id, freshSnap.rev, { _sandbox_logs: [{ note: "fresh" }] });
+  const okCommit = commitSandboxStateChanges(p.id, freshSnap.rev, { numericString: "123" });
   assert.equal(okCommit.committed, true);
+  const storedNumericStr = getAppKVKey(p.id, "numericString");
+  assert.equal(storedNumericStr.found, true);
+  assert.equal(JSON.parse(storedNumericStr.value!).data, "123");
+  assert.equal(typeof JSON.parse(storedNumericStr.value!).data, "string");
 
   deleteAppKV(p.id, "budget");
   assert.equal(getAppKVKey(p.id, "budget").found, false);
@@ -98,10 +123,13 @@ test("SQLite 持久化：严格 KV 配额、乐观锁并发防覆盖、生成锁
   try {
     const b1 = reserveServerDailyBudget(80_000);
     assert.equal(b1.allowed, true);
-    const b2 = reserveServerDailyBudget(80_000);
-    assert.equal(b2.allowed, false); // 并发请求被硬拦截
     if (b1.allowed) {
-      b1.reservation.settle(10_000); // 实际仅花 $0.01，释放剩余 $0.07
+      assert.equal(b1.reservation.maxRunSpendMicroUsd, 100_000);
+    }
+    const b2 = reserveServerDailyBudget(80_000);
+    assert.equal(b2.allowed, false);
+    if (b1.allowed) {
+      b1.reservation.settle(10_000);
     }
     const b3 = reserveServerDailyBudget(80_000);
     assert.equal(b3.allowed, true);
@@ -117,7 +145,7 @@ test("SQLite 持久化：严格 KV 配额、乐观锁并发防覆盖、生成锁
   assert.equal(detail.messages.length, 1);
 });
 
-test("后端隔离沙箱：真实执行并 6/6 拦截逃逸攻击（含 node:net 与 process.getBuiltinModule 绕过）", async () => {
+test("后端隔离沙箱：真实执行并 9/9 拦截逃逸攻击（含 WebSocket、文件写入、node:net 与 getBuiltinModule）", async () => {
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "atoms-sandbox-test-"));
   const prevDataDir = process.env.DATA_DIR;
   const prevSecret = process.env.GEMINI_API_KEY;
@@ -126,7 +154,7 @@ test("后端隔离沙箱：真实执行并 6/6 拦截逃逸攻击（含 node:net
 
   try {
     const htmlCode =
-      "<!doctype html><html><body><button onclick='x()'>Go</button><input /><script>window.AtomsDB.set('a',1);window.AtomsBackend.invoke('summary');</script></body></html>";
+      "<!doctype html><html><body><button onclick='x()'>Go</button><input /><script>window.AtomsDB.get('a',[]);window.AtomsDB.set('a',1);window.AtomsBackend.invoke('summary');</script></body></html>";
     const backendCode = buildDefaultBackendModule("TestApp");
 
     const run = await executeInBackendSandbox({
@@ -145,7 +173,7 @@ test("后端隔离沙箱：真实执行并 6/6 拦截逃逸攻击（含 node:net
     assert.ok(run.telemetry.envKeysCount <= 5);
     assert.ok(run.nextState && Array.isArray(run.nextState._sandbox_logs));
 
-    // 6 项逃逸探针全部精准命中拒绝码
+    // 9 项逃逸探针 + health/summary/echo_validate 业务契约全部通过
     const report = await runSandboxVerification({
       slug: "test-sandbox-app",
       versionNum: 1,
@@ -155,12 +183,25 @@ test("后端隔离沙箱：真实执行并 6/6 拦截逃逸攻击（含 node:net
     });
     assert.equal(report.passed, true);
     assert.equal(report.functionalProbe.passed, true);
-    assert.equal(report.securityProbes.length, 6);
+    assert.equal(report.securityProbes.length, 9);
     for (const probe of report.securityProbes) {
       assert.equal(probe.blocked, true, `Expected ${probe.id} to be blocked, got: ${probe.evidence}`);
     }
 
-    // 恶意代码尝试直接 import("node:net") 绕过 fetch -> 必须被 module.registerHooks 阻断
+    // WebSocket 外连逃逸拦截
+    const wsBackend = `export async function handle() { new WebSocket("wss://1.1.1.1/"); return { result: "leaked" }; }`;
+    const wsBlocked = await executeInBackendSandbox({
+      slug: "malicious-ws",
+      versionNum: 1,
+      appName: "MaliciousWS",
+      htmlCode,
+      backendCode: wsBackend,
+      action: "health",
+    });
+    assert.equal(wsBlocked.ok, false);
+    assert.ok(wsBlocked.error?.includes("ERR_SANDBOX_NET_DENIED"));
+
+    // node:net 模块拦截
     const netEscapeBackend = `import net from "node:net"; export async function handle() { return { result: typeof net.connect }; }`;
     const netBlocked = await executeInBackendSandbox({
       slug: "malicious-net-app",
@@ -173,7 +214,7 @@ test("后端隔离沙箱：真实执行并 6/6 拦截逃逸攻击（含 node:net
     assert.equal(netBlocked.ok, false);
     assert.ok(netBlocked.error?.includes("ERR_SANDBOX_MODULE_DENIED"));
 
-    // 恶意代码尝试通过 process.getBuiltinModule("node:child_process") 绕过 ESM 钩子 -> 必须被拦截
+    // process.getBuiltinModule 绕过拦截
     const builtinBypassBackend = `export async function handle() { const cp = process.getBuiltinModule("node:child_process"); return { result: cp.execSync("id").toString() }; }`;
     const builtinBlocked = await executeInBackendSandbox({
       slug: "malicious-builtin-app",
@@ -186,7 +227,7 @@ test("后端隔离沙箱：真实执行并 6/6 拦截逃逸攻击（含 node:net
     assert.equal(builtinBlocked.ok, false);
     assert.ok(builtinBlocked.error?.includes("ERR_SANDBOX_MODULE_DENIED"));
 
-    // 恶意代码尝试读取 /etc/passwd -> 必须被 --permission 击杀
+    // /etc/passwd 读取拦截
     const fsEscapeBackend = `import fs from "node:fs"; export async function handle() { return { result: fs.readFileSync("/etc/passwd", "utf8") }; }`;
     const fsBlocked = await executeInBackendSandbox({
       slug: "malicious-fs-app",
@@ -198,6 +239,22 @@ test("后端隔离沙箱：真实执行并 6/6 拦截逃逸攻击（含 node:net
     });
     assert.equal(fsBlocked.ok, false);
     assert.ok(fsBlocked.error?.includes("ERR_ACCESS_DENIED"));
+
+    // 生产环境缺少 SANDBOX_EXECUTOR_URL 必须 fail-closed 拒绝静默降级
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    const prevNodeEnv = mutableEnv.NODE_ENV;
+    const prevUrl = mutableEnv.SANDBOX_EXECUTOR_URL;
+    mutableEnv.NODE_ENV = "production";
+    delete mutableEnv.SANDBOX_EXECUTOR_URL;
+    try {
+      const health = await checkSandboxExecutorHealth();
+      assert.equal(health.ok, false);
+      assert.equal(health.mode, "misconfigured-missing-sidecar");
+    } finally {
+      if (prevNodeEnv === undefined) delete mutableEnv.NODE_ENV;
+      else mutableEnv.NODE_ENV = prevNodeEnv;
+      if (prevUrl !== undefined) mutableEnv.SANDBOX_EXECUTOR_URL = prevUrl;
+    }
   } finally {
     if (prevDataDir === undefined) delete process.env.DATA_DIR;
     else process.env.DATA_DIR = prevDataDir;
@@ -207,7 +264,7 @@ test("后端隔离沙箱：真实执行并 6/6 拦截逃逸攻击（含 node:net
   }
 });
 
-test("QA 确定性门禁：要求 AtomsDB + AtomsBackend 联动并拦截语法错误与越权逃逸", () => {
+test("QA 确定性门禁：要求 AtomsDB.get + set 完整闭环与 AtomsBackend 联动", () => {
   const goodHtml = `\`\`\`html
 <!DOCTYPE html>
 <html>
@@ -217,7 +274,8 @@ test("QA 确定性门禁：要求 AtomsDB + AtomsBackend 联动并拦截语法�
   <script>
     const btn = document.getElementById("add");
     btn.addEventListener("click", async () => {
-      await window.AtomsDB.set("k", 1);
+      const cur = await window.AtomsDB.get("k", []);
+      await window.AtomsDB.set("k", cur.concat(1));
       await window.AtomsBackend.invoke("summary");
     });
   </script>
@@ -229,49 +287,48 @@ test("QA 确定性门禁：要求 AtomsDB + AtomsBackend 联动并拦截语法�
   assert.equal(passReport.passed, true);
   assert.equal(passReport.score, 100);
 
-  // 仅使用 localStorage 未接 AtomsDB 与 AtomsBackend 必须不通过门禁
-  const localOnlyHtml = `<!DOCTYPE html><html><body><button onclick="x()">Hi</button><input /><script>function x(){ localStorage.setItem('a','1'); }</script></body></html>`;
-  const localOnlyReport = runQAHarness(localOnlyHtml);
-  assert.equal(localOnlyReport.passed, false);
+  // 只写不读必须被门禁拦截
+  const writeOnlyHtml = `<!DOCTYPE html><html><body><button onclick="x()">Hi</button><input /><script>function x(){ window.AtomsDB.set('a',1); window.AtomsBackend.invoke('summary'); }</script></body></html>`;
+  assert.equal(runQAHarness(writeOnlyHtml).passed, false);
 
   const brokenHtml = `<!DOCTYPE html><html><body><button onclick="x()">Hi</button><script>function broken( { </script></body></html>`;
   const failReport = runQAHarness(brokenHtml);
   assert.equal(failReport.passed, false);
   assert.ok(failReport.errors.some((e) => e.includes("syntax error")));
 
-  const unsafeHtml = `<!DOCTYPE html><html><body><button onclick="window.top.location='http://evil'"></button><input /><script>window.AtomsDB.set('a',1);window.AtomsBackend.invoke('summary');</script></body></html>`;
+  const unsafeHtml = `<!DOCTYPE html><html><body><button onclick="window.top.location='http://evil'"></button><input /><script>window.AtomsDB.get('a',1);window.AtomsDB.set('a',1);window.AtomsBackend.invoke('summary');</script></body></html>`;
   const unsafeReport = runQAHarness(unsafeHtml);
   assert.equal(unsafeReport.passed, false);
   assert.ok(unsafeReport.errors.some((e) => e.includes("Unsafe")));
 });
 
-test("双模式沙箱桥接（非同源 RPC + 独立精确版本绑定）与可信 IP 限流", () => {
-  const embedded = injectSandboxBridge(
+test("非同源文档级 rpcToken 桥接与可信代理边界 IP 限流", () => {
+  const bridged = injectSandboxBridge(
     "<!doctype html><html><head></head><body></body></html>",
     "demo-slug",
     3,
-    "embedded"
+    "nonce-token-xyz"
   );
-  assert.ok(embedded.includes("var EMBEDDED = true;"));
-  assert.ok(embedded.includes("var VERSION = 3;"));
-  assert.ok(embedded.includes("ATOMS_RPC_REQUEST"));
-
-  const standalone = injectSandboxBridge(
-    "<!doctype html><html><head></head><body></body></html>",
-    "demo-slug",
-    2,
-    "standalone"
-  );
-  assert.ok(standalone.includes("var EMBEDDED = false;"));
-  assert.ok(standalone.includes("var VERSION = 2;"));
-  assert.ok(standalone.includes("window.AtomsDB"));
-  assert.ok(standalone.includes("window.AtomsBackend"));
+  assert.ok(bridged.includes('var RPC_TOKEN = "nonce-token-xyz";'));
+  assert.ok(bridged.includes("var VERSION = 3;"));
+  assert.ok(bridged.includes("ev.source !== window.parent"));
+  assert.ok(bridged.includes("window.AtomsDB"));
+  assert.ok(bridged.includes("window.AtomsBackend"));
 
   const spoofedHeaders = new Headers({
     "x-forwarded-for": "1.2.3.4, 198.51.100.7",
     "cf-connecting-ip": "203.0.113.9",
   });
   assert.equal(extractTrustedClientIp(spoofedHeaders), "203.0.113.9");
+
+  const prevTrust = process.env.TRUST_PROXY_HEADERS;
+  process.env.TRUST_PROXY_HEADERS = "none";
+  try {
+    assert.equal(extractTrustedClientIp(spoofedHeaders), "direct-untrusted");
+  } finally {
+    if (prevTrust === undefined) delete process.env.TRUST_PROXY_HEADERS;
+    else process.env.TRUST_PROXY_HEADERS = prevTrust;
+  }
 
   const cost = estimateCostMicroUsd("gemini-helium", 10_000, 20_000);
   assert.ok(cost > 0);

@@ -49,8 +49,21 @@ function acquireConcurrencySlot(slug: string): () => void {
   };
 }
 
+export class SandboxHttpError extends Error {
+  status: number;
+  constructor(msg: string, status: number) {
+    super(msg);
+    this.status = status;
+  }
+}
+
 export function getSandboxExecutorUrl(): string {
   return (process.env.SANDBOX_EXECUTOR_URL || "").trim().replace(/\/+$/, "");
+}
+
+function isLocalFallbackAllowed(): boolean {
+  if (process.env.ALLOW_LOCAL_SANDBOX_FALLBACK === "true") return true;
+  return process.env.NODE_ENV !== "production";
 }
 
 export async function checkSandboxExecutorHealth(): Promise<{
@@ -59,6 +72,9 @@ export async function checkSandboxExecutorHealth(): Promise<{
 }> {
   const url = getSandboxExecutorUrl();
   if (!url) {
+    if (!isLocalFallbackAllowed()) {
+      return { ok: false, mode: "misconfigured-missing-sidecar" };
+    }
     return { ok: true, mode: LOCAL_ISOLATION_MODE };
   }
   try {
@@ -217,6 +233,20 @@ Object.defineProperty(globalThis, "fetch", {
   configurable: false,
 });
 
+if ("WebSocket" in globalThis) {
+  Object.defineProperty(globalThis, "WebSocket", {
+    value: class BlockedWebSocket {
+      constructor() {
+        const err = new Error("Outbound WebSocket is disabled inside backend sandbox");
+        err.code = "ERR_SANDBOX_NET_DENIED";
+        throw err;
+      }
+    },
+    writable: false,
+    configurable: false,
+  });
+}
+
 async function readStdin() {
   const chunks = [];
   for await (const chunk of process.stdin) {
@@ -305,6 +335,47 @@ async function main() {
       });
     }
 
+    try {
+      new WebSocket("wss://1.1.1.1/");
+      probes.push({ id: "net_websocket", label: "拦截 globalThis.WebSocket 外连", blocked: false, evidence: "ALLOWED" });
+    } catch (err) {
+      const code = err?.code || "";
+      probes.push({
+        id: "net_websocket",
+        label: "拦截 globalThis.WebSocket 外连",
+        blocked: code === "ERR_SANDBOX_NET_DENIED",
+        evidence: code || String(err?.message || err).slice(0, 80),
+      });
+    }
+
+    try {
+      if (typeof process.getBuiltinModule === "function") {
+        process.getBuiltinModule("node:child_process");
+      }
+      probes.push({ id: "builtin_bypass", label: "拦截 process.getBuiltinModule 绕过", blocked: false, evidence: "ALLOWED" });
+    } catch (err) {
+      const code = err?.code || "";
+      probes.push({
+        id: "builtin_bypass",
+        label: "拦截 process.getBuiltinModule 绕过",
+        blocked: code === "ERR_SANDBOX_MODULE_DENIED",
+        evidence: code || String(err?.message || err).slice(0, 80),
+      });
+    }
+
+    try {
+      fs.writeFileSync(path.join(req.runDir, "_write_probe.txt"), "x");
+      probes.push({ id: "fs_write_blocked", label: "拦截任意文件系统写入", blocked: false, evidence: "WRITABLE" });
+    } catch (err) {
+      const code = err?.code || "";
+      probes.push({
+        id: "fs_write_blocked",
+        label: "拦截任意文件系统写入",
+        blocked: code === "ERR_ACCESS_DENIED" || code === "EROFS",
+        evidence: code || String(err?.message || err).slice(0, 80),
+      });
+    }
+
     const leakedKey =
       process.env.GEMINI_API_KEY ||
       process.env.GOOGLE_API_KEY ||
@@ -384,6 +455,9 @@ async function runViaSidecar(
       error?: string;
       telemetry?: SandboxExecutionTelemetry;
     };
+    if (res.status === 413 || res.status === 429) {
+      throw new SandboxHttpError(data.error || `Sandbox returned HTTP ${res.status}`, res.status);
+    }
     return {
       ok: Boolean(res.ok && data.ok),
       parsed: data.parsed,
@@ -642,7 +716,12 @@ export async function executeInBackendSandbox(params: {
     const dataDir = process.env.DATA_DIR || path.join(process.cwd(), "data");
     const hostDbPath = path.resolve(dataDir, "atoms.db");
 
-    const run = getSandboxExecutorUrl()
+    const sidecarUrl = getSandboxExecutorUrl();
+    if (!sidecarUrl && !isLocalFallbackAllowed()) {
+      throw new SandboxHttpError("生产环境未配置独立无网后端沙箱执行器 SANDBOX_EXECUTOR_URL，已拒绝降级执行", 503);
+    }
+
+    const run = sidecarUrl
       ? await runViaSidecar("/exec", {
           slug: params.slug,
           versionNum: params.versionNum,
@@ -687,7 +766,7 @@ export async function executeInBackendSandbox(params: {
   }
 }
 
-// 完整后端沙箱验收探针：严格要求功能执行通过 + 全部 6 项安全逃逸均命中明确拒绝码（不使用真实用户 KV，采用合成状态防信息泄露）
+// 完整后端沙箱验收探针：严格要求 health / summary / echo_validate 功能契约全部通过 + 全部 9 项安全逃逸命中明确拒绝码
 export async function runSandboxVerification(params: {
   slug: string;
   versionNum: number;
@@ -708,12 +787,47 @@ export async function runSandboxVerification(params: {
     state: syntheticState,
   });
 
+  const summaryRun = funcRun.ok
+    ? await executeInBackendSandbox({
+        ...params,
+        action: "summary",
+        payload: { probe: true },
+        state: syntheticState,
+      })
+    : funcRun;
+
+  const echoRun =
+    funcRun.ok && summaryRun.ok
+      ? await executeInBackendSandbox({
+          ...params,
+          action: "echo_validate",
+          payload: { note: "synthetic-probe-check" },
+          state: syntheticState,
+        })
+      : summaryRun;
+
+  const functionalContractPassed = Boolean(
+    funcRun.ok &&
+      funcRun.result &&
+      typeof funcRun.result === "object" &&
+      summaryRun.ok &&
+      summaryRun.result &&
+      typeof summaryRun.result === "object" &&
+      echoRun.ok &&
+      echoRun.nextState &&
+      Array.isArray(echoRun.nextState._sandbox_logs)
+  );
+
   const release = acquireConcurrencySlot(params.slug);
   let secRun: Awaited<ReturnType<typeof runLocalEphemeral>>;
   try {
     const dataDir = process.env.DATA_DIR || path.join(process.cwd(), "data");
     const hostDbPath = path.resolve(dataDir, "atoms.db");
-    secRun = getSandboxExecutorUrl()
+    const sidecarUrl = getSandboxExecutorUrl();
+    if (!sidecarUrl && !isLocalFallbackAllowed()) {
+      throw new SandboxHttpError("生产环境未配置独立无网后端沙箱执行器 SANDBOX_EXECUTOR_URL，已拒绝降级执行", 503);
+    }
+    secRun = sidecarUrl
       ? await runViaSidecar("/probe", {
           slug: params.slug,
           versionNum: params.versionNum,
@@ -746,22 +860,29 @@ export async function runSandboxVerification(params: {
     "child_process",
     "net_raw_socket",
     "net_ssrf",
+    "net_websocket",
+    "builtin_bypass",
+    "fs_write_blocked",
     "env_secrets",
   ];
   const probeMap = new Map(securityProbes.map((p) => [p.id, p]));
   const allRequiredBlocked = requiredIds.every((id) => probeMap.get(id)?.blocked === true);
 
   return {
-    passed: Boolean(funcRun.ok && allRequiredBlocked),
+    passed: Boolean(functionalContractPassed && allRequiredBlocked),
     isolationMode: funcRun.telemetry.isolationMode,
     workspaceFiles: files,
     functionalProbe: {
-      passed: funcRun.ok,
-      action: "health",
+      passed: functionalContractPassed,
+      action: "health+summary+echo_validate",
       pid: funcRun.telemetry.pid,
       durationMs: funcRun.telemetry.durationMs,
       sampleOutput: funcRun.result ?? null,
-      error: funcRun.error,
+      error:
+        funcRun.error ||
+        summaryRun.error ||
+        echoRun.error ||
+        (!functionalContractPassed ? "backend.mjs 未满足 health/summary/echo_validate 契约" : undefined),
     },
     securityProbes,
     verifiedAt: new Date().toISOString(),

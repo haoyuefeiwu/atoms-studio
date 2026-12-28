@@ -208,13 +208,40 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     return `${detail.project.id}:${currentVersion.versionNum}`;
   }, [detail, currentVersion]);
 
-  const activeContextRef = useRef<{ slug: string; versionNum: number } | null>(null);
+  // 构造工作台非同源隔离 srcDoc 与一次性文档级 rpcToken（无 allow-same-origin，防导航后复用通道）
+  const { previewSrcDoc, previewRpcToken } = useMemo(() => {
+    if (!detail || !currentVersion) return { previewSrcDoc: "", previewRpcToken: "" };
+    const token =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `rpc_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    return {
+      previewRpcToken: token,
+      previewSrcDoc: injectSandboxBridge(
+        currentVersion.htmlCode,
+        detail.project.slug,
+        currentVersion.versionNum,
+        token
+      ),
+    };
+  }, [detail, currentVersion, reloadNonce]);
+
+  const activeContextRef = useRef<{ slug: string; versionNum: number; rpcToken: string } | null>(null);
   useEffect(() => {
     activeContextRef.current =
-      detail && currentVersion
-        ? { slug: detail.project.slug, versionNum: currentVersion.versionNum }
+      detail && currentVersion && previewRpcToken
+        ? { slug: detail.project.slug, versionNum: currentVersion.versionNum, rpcToken: previewRpcToken }
         : null;
-  }, [detail, currentVersion]);
+  }, [detail, currentVersion, previewRpcToken]);
+
+  // 主动清理早期版本可能残留在浏览器 sessionStorage 中的旧 BYOK Key
+  useEffect(() => {
+    try {
+      sessionStorage.removeItem("atoms_byok_gemini_key");
+    } catch {
+      // 忽略无痕模式限制
+    }
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -232,7 +259,13 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
 
       const data = ev.data;
       if (!data || typeof data !== "object") return;
-      if (data.slug !== ctx.slug || Number(data.version) !== ctx.versionNum) return;
+      if (
+        data.token !== ctx.rpcToken ||
+        data.slug !== ctx.slug ||
+        Number(data.version) !== ctx.versionNum
+      ) {
+        return;
+      }
 
       if (data.type === "ATOMS_PREVIEW_ERROR") {
         setPreviewErrors((prev) => {
@@ -247,10 +280,19 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
       }
 
       if (data.type === "ATOMS_RPC_REQUEST" && typeof data.id === "string") {
+        const expectedToken = ctx.rpcToken;
         const reply = (ok: boolean, payload?: unknown, error?: string) => {
+          // 异步返回时再次确认当前预览文档未被重载或替换，防止向导航后的文档发送响应
+          if (
+            !activeContextRef.current ||
+            activeContextRef.current.rpcToken !== expectedToken ||
+            previewIframeRef.current?.contentWindow !== iframeWin
+          ) {
+            return;
+          }
           try {
             iframeWin.postMessage(
-              { type: "ATOMS_RPC_RESPONSE", id: data.id, ok, payload, error },
+              { type: "ATOMS_RPC_RESPONSE", token: expectedToken, id: data.id, ok, payload, error },
               "*"
             );
           } catch {
@@ -336,17 +378,26 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     }
   }, []);
 
-  const loadProject = useCallback(async (projectId: string) => {
-    const res = await fetch(`/api/projects/${projectId}`, { cache: "no-store" });
-    if (!res.ok) return;
-    const data = (await res.json()) as ProjectDetail;
-    setDetail(data);
-    setSelectedVersionNum(data.project.activeVersion || data.versions[0]?.versionNum || 0);
-    setPreviewErrors([]);
-    setShowDiff(false);
-    setRunError(null);
-    setShowHistoryDrawer(false);
-  }, []);
+  const loadProject = useCallback(
+    async (projectId: string, opts?: { preserveRunError?: boolean; keepActiveStream?: boolean }) => {
+      if (!opts?.keepActiveStream) {
+        activeRunIdRef.current++;
+        setIsGenerating(false);
+      }
+      const res = await fetch(`/api/projects/${projectId}`, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as ProjectDetail;
+      setDetail(data);
+      setSelectedVersionNum(data.project.activeVersion || data.versions[0]?.versionNum || 0);
+      setPreviewErrors([]);
+      setShowDiff(false);
+      if (!opts?.preserveRunError) {
+        setRunError(null);
+      }
+      setShowHistoryDrawer(false);
+    },
+    []
+  );
 
   const previousVersion: ProjectVersion | null = useMemo(() => {
     if (!detail || !currentVersion) return null;
@@ -465,16 +516,19 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
               );
             } else if (evt.type === "run_complete") {
               sawTerminalEvent = true;
-              await loadProject(projectId);
+              if (activeRunIdRef.current !== runId) return;
+              await loadProject(projectId, { keepActiveStream: true });
               await refreshProjects();
+              if (activeRunIdRef.current !== runId) return;
               setSelectedVersionNum(evt.version.versionNum);
               setRightTab("preview");
               setReloadNonce((n) => n + 1);
               showToast(`v${evt.version.versionNum} 已通过发布门禁并持久化上线`);
             } else if (evt.type === "run_error") {
               sawTerminalEvent = true;
+              if (activeRunIdRef.current !== runId) return;
               setRunError(evt.message);
-              await loadProject(projectId);
+              await loadProject(projectId, { preserveRunError: true, keepActiveStream: true });
               await refreshProjects();
             }
           }
@@ -482,7 +536,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
 
         if (!sawTerminalEvent && activeRunIdRef.current === runId) {
           setRunError("流式连接在完成前意外中断，请刷新项目查看服务端最新状态。");
-          await loadProject(projectId);
+          await loadProject(projectId, { preserveRunError: true, keepActiveStream: true });
         }
       } catch (err) {
         if (activeRunIdRef.current === runId) {
@@ -673,7 +727,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
         setSandboxReportByKey((prev) => ({ ...prev, [scopeKey]: data.report! }));
         const blocked = data.report.securityProbes.filter((p) => p.blocked).length;
         showToast(
-          `6 项安全攻防探针完成：功能${data.report.functionalProbe.passed ? "通过" : "失败"} · ${blocked}/${data.report.securityProbes.length} 项逃逸已拦截`
+          `9 项安全攻防探针完成：功能${data.report.functionalProbe.passed ? "通过" : "失败"} · ${blocked}/${data.report.securityProbes.length} 项逃逸已拦截`
         );
       } else {
         showToast(data.error || "安全探针执行失败");
@@ -689,17 +743,6 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     if (!detail || typeof window === "undefined") return "";
     return `${window.location.origin}/p/${detail.project.slug}`;
   }, [detail]);
-
-  // 构造工作台非同源隔离 srcDoc（无 allow-same-origin，完全独立 opaque origin + postMessage 桥接）
-  const previewSrcDoc = useMemo(() => {
-    if (!detail || !currentVersion) return "";
-    return injectSandboxBridge(
-      currentVersion.htmlCode,
-      detail.project.slug,
-      currentVersion.versionNum,
-      "embedded"
-    );
-  }, [detail, currentVersion]);
 
   const currentSandboxRunOutput = versionScopeKey ? sandboxRunByKey[versionScopeKey] || null : null;
   const currentSandboxReport =
@@ -1474,7 +1517,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                           className="flex items-center gap-1.5 rounded-lg border border-indigo-500/50 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-40"
                         >
                           <ShieldCheck className="h-3.5 w-3.5" />
-                          <span>6 项安全逃逸攻防自测</span>
+                          <span>9 项安全逃逸攻防自测</span>
                         </button>
                       </div>
                     </div>
@@ -1564,7 +1607,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                         onClick={handleRunSandboxProbe}
                         className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
                       >
-                        立即运行 6 项探针
+                        立即运行 9 项探针
                       </button>
                     </div>
                   )}

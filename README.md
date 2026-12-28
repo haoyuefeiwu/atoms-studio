@@ -24,12 +24,12 @@ flowchart LR
 
 1. **双容器物理隔离的无外网后端沙箱（`sandbox/server.mjs` + `Dockerfile.sandbox` + `compose.production.yml` + `src/lib/backend-sandbox.ts`）**：
    - **OS / 容器层物理断网与降权隔离**：独立 `atoms-studio-sandbox` Sidecar 容器仅接入 `internal: true` 私有 Docker 网络（**无外网路由，无法访问云元数据或外部主机**）、`read_only: true` 只读根文件系统 + `32MB tmpfs` 一次性临时目录、`cap_drop: ALL`、`no-new-privileges:true`、cgroup 硬限额（`256MB RAM` / `0.5 CPU` / `64 PIDs`）、**不挂载 SQLite 数据卷、不注入 `GEMINI_API_KEY`**；
-   - **进程与模块层纵深防御**：每次调用创建一次性随机目录并在退出后立即销毁（杜绝目录竞态），派生短生命周期 `node --permission --allow-fs-read=<ephemeralRunDir> --max-old-space-size=64` 子进程，并注入 `module.registerHooks` + 封锁 `process.getBuiltinModule / dlopen / binding` 与 `globalThis.fetch`，全面拦截 `node:net / http / https / dns / dgram / tls / child_process / worker_threads / inspector / vm`；
-   - **6 项安全逃逸攻防自测（合成状态，零用户数据泄露）**：通过 `POST /api/apps/:slug/sandbox/probe` 实测并要求全部精准命中明确拒绝码（`fs_etc_passwd`、`fs_host_db`、`child_process`、`net_raw_socket`、`net_ssrf`、`env_secrets`）。
-2. **前端非同源隔离预览与独立分享防护（`src/lib/sandbox-bridge.ts` + `src/components/AtomsWorkspace.tsx` + `src/app/p/[slug]/route.ts`）**：
-   - 工作台预览 `<iframe>` **移除 `allow-same-origin`**，使生成页面运行于完全独立的 opaque `null` 源，无法读取宿主 DOM、Cookie 或用户 BYOK Key（BYOK Key 亦仅驻留 React 内存，绝不写入 `sessionStorage`/`localStorage`）；
-   - 通过严格校验 `ev.source` + `slug` + `version` 的白名单 `postMessage` RPC 透明代理 `window.AtomsDB` 与 `window.AtomsBackend`；
-   - 独立分享路由 `/p/:slug` 严格绑定 `?v=N`（版本不存在返回 `404`），响应附加 `X-Frame-Options: DENY` 与严格 CSP（`frame-ancestors 'none'`, `connect-src 'self'`）。
+   - **进程与模块层纵深防御**：每次调用创建一次性随机目录并在退出后立即销毁（杜绝目录竞态），派生短生命周期 `node --permission --allow-fs-read=<ephemeralRunDir> --max-old-space-size=64` 子进程，并注入 `module.registerHooks` + 封锁 `process.getBuiltinModule / dlopen / binding`、`globalThis.fetch` 与 `globalThis.WebSocket`，生产环境未配置 `SANDBOX_EXECUTOR_URL` 时默认 Fail-Closed 拒绝降级；
+   - **9 项安全逃逸攻防自测（合成状态，零用户数据泄露）**：通过 `POST /api/apps/:slug/sandbox/probe` 实测并验证 `health`/`summary`/`echo_validate` 契约与全部 9 项安全拦截（`fs_etc_passwd`、`fs_host_db`、`child_process`、`net_raw_socket`、`net_ssrf`、`net_websocket`、`builtin_bypass`、`fs_write_blocked`、`env_secrets`）。
+2. **全链路非同源隔离预览与独立分享外壳（`src/lib/sandbox-bridge.ts` + `src/components/AtomsWorkspace.tsx` + `src/app/p/[slug]/route.ts`）**：
+   - 无论是工作台预览还是独立分享路由 `/p/:slug`，生成应用 HTML 均运行于**移除 `allow-same-origin` 的 `srcdoc` 隔离 `<iframe>`**（独立 opaque `null` 源），彻底杜绝生成代码在主站同源执行或触碰宿主 DOM/BYOK 密钥；
+   - 通过绑定一次性随机 `rpcToken` 且严格校验 `ev.source` + `slug` + `version` 的受限 `postMessage` RPC 代理 `window.AtomsDB` 与 `window.AtomsBackend`；
+   - 独立分享页与 `/sandbox/run` 均强制校验发布门禁，未通过 QA 或后端沙箱的版本返回 `403` 拒绝公开渲染或执行。
 3. **双层真实跨设备持久化 + 严格配额与并发控制（`src/lib/db.ts` + `src/lib/costgate.ts`）**：
    - 单个应用强制配额（单 key ≤ 128B、单值 ≤ 64KB、最多 50 keys、总容量 ≤ 512KB、请求体 ≤ 128KB），超限直接返回 `413` 绝不静默截断；
    - 后端沙箱 `nextState` 落盘采用 `kv_rev` 乐观锁事务校验，并发冲突返回 `409`；
