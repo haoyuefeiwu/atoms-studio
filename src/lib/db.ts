@@ -11,6 +11,7 @@ import type {
   ProjectMessage,
   ProjectVersion,
   QAReport,
+  SandboxReport,
 } from "./types";
 
 // 单例 SQLite 连接（基于 Node 24 原生 node:sqlite，零 C++ 原生编译依赖）
@@ -84,7 +85,9 @@ function initSchema(db: DatabaseSync): void {
       prd_json TEXT,
       architecture_md TEXT NOT NULL DEFAULT '',
       html_code TEXT NOT NULL,
+      backend_code TEXT NOT NULL DEFAULT '',
       qa_report_json TEXT,
+      sandbox_report_json TEXT,
       model TEXT NOT NULL,
       input_tokens INTEGER NOT NULL DEFAULT 0,
       output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -124,6 +127,16 @@ function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_versions_project ON versions(project_id, version_num);
     CREATE INDEX IF NOT EXISTS idx_traces_project ON agent_traces(project_id, version_num, id);
   `);
+
+  // 兼容存量 SQLite 数据库的幂等增量迁移（零停机新增多文件后端代码与沙箱验收报告列）
+  const cols = db.prepare(`PRAGMA table_info(versions)`).all() as Array<{ name: string }>;
+  const colNames = new Set(cols.map((c) => c.name));
+  if (!colNames.has("backend_code")) {
+    db.exec(`ALTER TABLE versions ADD COLUMN backend_code TEXT NOT NULL DEFAULT '';`);
+  }
+  if (!colNames.has("sandbox_report_json")) {
+    db.exec(`ALTER TABLE versions ADD COLUMN sandbox_report_json TEXT;`);
+  }
 }
 
 function nowISO(): string {
@@ -182,7 +195,9 @@ function mapVersion(row: Record<string, unknown>): ProjectVersion {
     prd: safeJsonParse<PRD>(row.prd_json),
     architectureMd: String(row.architecture_md || ""),
     htmlCode: String(row.html_code),
+    backendCode: String(row.backend_code || ""),
     qaReport: safeJsonParse<QAReport>(row.qa_report_json),
+    sandboxReport: safeJsonParse<SandboxReport>(row.sandbox_report_json),
     model: String(row.model),
     inputTokens: Number(row.input_tokens || 0),
     outputTokens: Number(row.output_tokens || 0),
@@ -305,7 +320,9 @@ export function saveVersion(input: {
   prd: PRD | null;
   architectureMd: string;
   htmlCode: string;
+  backendCode?: string;
   qaReport: QAReport | null;
+  sandboxReport?: SandboxReport | null;
   model: string;
   inputTokens: number;
   outputTokens: number;
@@ -316,9 +333,9 @@ export function saveVersion(input: {
   const ts = nowISO();
   db.prepare(
     `INSERT INTO versions (
-       project_id, version_num, summary, prd_json, architecture_md, html_code,
-       qa_report_json, model, input_tokens, output_tokens, cost_micro_usd, duration_ms, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       project_id, version_num, summary, prd_json, architecture_md, html_code, backend_code,
+       qa_report_json, sandbox_report_json, model, input_tokens, output_tokens, cost_micro_usd, duration_ms, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     input.projectId,
     input.versionNum,
@@ -326,7 +343,9 @@ export function saveVersion(input: {
     input.prd ? JSON.stringify(input.prd) : null,
     input.architectureMd,
     input.htmlCode,
+    input.backendCode || "",
     input.qaReport ? JSON.stringify(input.qaReport) : null,
+    input.sandboxReport ? JSON.stringify(input.sandboxReport) : null,
     input.model,
     input.inputTokens,
     input.outputTokens,
@@ -339,6 +358,18 @@ export function saveVersion(input: {
     .prepare(`SELECT * FROM versions WHERE project_id = ? AND version_num = ?`)
     .get(input.projectId, input.versionNum) as Record<string, unknown>;
   return mapVersion(row);
+}
+
+export function updateVersionSandbox(
+  projectId: string,
+  versionNum: number,
+  backendCode: string,
+  sandboxReport: SandboxReport
+): void {
+  const db = getDb();
+  db.prepare(
+    `UPDATE versions SET backend_code = ?, sandbox_report_json = ? WHERE project_id = ? AND version_num = ?`
+  ).run(backendCode, JSON.stringify(sandboxReport), projectId, versionNum);
 }
 
 export function saveAgentTrace(input: {

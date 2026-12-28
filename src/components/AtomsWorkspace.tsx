@@ -17,6 +17,7 @@ import {
   Layers,
   Loader2,
   Monitor,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -25,6 +26,7 @@ import {
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Terminal,
   Trash2,
   Wrench,
   X,
@@ -39,10 +41,12 @@ import {
   type ProjectDetail,
   type ProjectVersion,
   type QAReport,
+  type SandboxExecutionTelemetry,
+  type SandboxReport,
   type SSEEvent,
 } from "@/lib/types";
 
-type RightTab = "preview" | "code" | "plan";
+type RightTab = "preview" | "code" | "sandbox" | "plan";
 
 interface LiveAgentStep {
   role: AgentRole;
@@ -105,6 +109,19 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
   );
   const [toast, setToast] = useState<string | null>(null);
 
+  // 后端隔离沙箱实测面板状态
+  const [sandboxRunning, setSandboxRunning] = useState(false);
+  const [sandboxAction, setSandboxAction] = useState<"health" | "echo_validate" | "export_summary_csv">("health");
+  const [sandboxRunOutput, setSandboxRunOutput] = useState<{
+    ok: boolean;
+    result: unknown;
+    error?: string;
+    telemetry: SandboxExecutionTelemetry;
+  } | null>(null);
+  const [liveSandboxReport, setLiveSandboxReport] = useState<SandboxReport | null>(null);
+  const [liveBackendCode, setLiveBackendCode] = useState<string>("");
+  const [selectedFile, setSelectedFile] = useState<"backend.mjs" | "manifest.json" | "index.html">("backend.mjs");
+
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -162,6 +179,9 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     setPreviewErrors([]);
     setShowDiff(false);
     setRunError(null);
+    setSandboxRunOutput(null);
+    setLiveSandboxReport(null);
+    setLiveBackendCode("");
     setShowHistoryDrawer(false);
   }, []);
 
@@ -413,6 +433,74 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     a.download = `${detail.project.slug}-v${currentVersion.versionNum}.html`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleRunSandboxAction = async (
+    actionOverride?: "health" | "echo_validate" | "export_summary_csv"
+  ) => {
+    if (!detail || !currentVersion || sandboxRunning) return;
+    const action = actionOverride || sandboxAction;
+    setSandboxRunning(true);
+    try {
+      const res = await fetch(`/api/apps/${encodeURIComponent(detail.project.slug)}/sandbox/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          version: currentVersion.versionNum,
+          payload:
+            action === "echo_validate"
+              ? { note: `在线沙箱实时验证 @ ${new Date().toLocaleTimeString("zh-CN")}` }
+              : {},
+        }),
+      });
+      const data = (await res.json()) as {
+        ok: boolean;
+        result: unknown;
+        error?: string;
+        telemetry: SandboxExecutionTelemetry;
+      };
+      setSandboxRunOutput(data);
+      showToast(
+        data.ok
+          ? `隔离沙箱执行成功（PID ${data.telemetry.pid} · ${data.telemetry.durationMs}ms）`
+          : `沙箱返回异常：${data.error || "执行失败"}`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "沙箱请求失败");
+    } finally {
+      setSandboxRunning(false);
+    }
+  };
+
+  const handleRunSandboxProbe = async () => {
+    if (!detail || !currentVersion || sandboxRunning) return;
+    setSandboxRunning(true);
+    try {
+      const res = await fetch(
+        `/api/apps/${encodeURIComponent(detail.project.slug)}/sandbox/probe?v=${currentVersion.versionNum}`,
+        { cache: "no-store" }
+      );
+      const data = (await res.json()) as {
+        report?: SandboxReport;
+        backendCode?: string;
+        error?: string;
+      };
+      if (res.ok && data.report) {
+        setLiveSandboxReport(data.report);
+        if (data.backendCode) setLiveBackendCode(data.backendCode);
+        const blocked = data.report.securityProbes.filter((p) => p.blocked).length;
+        showToast(
+          `安全攻防探针完成：功能${data.report.functionalProbe.passed ? "通过" : "失败"} · ${blocked}/${data.report.securityProbes.length} 项逃逸已拦截`
+        );
+      } else {
+        showToast(data.error || "安全探针执行失败");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "安全探针请求失败");
+    } finally {
+      setSandboxRunning(false);
+    }
   };
 
   const shareUrl = useMemo(() => {
@@ -944,6 +1032,32 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                 </button>
                 <button
                   type="button"
+                  onClick={() => {
+                    setRightTab("sandbox");
+                    if (
+                      detail &&
+                      currentVersion &&
+                      !currentVersion.sandboxReport &&
+                      !liveSandboxReport &&
+                      !sandboxRunning
+                    ) {
+                      handleRunSandboxProbe();
+                    }
+                  }}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    rightTab === "sandbox"
+                      ? "bg-indigo-500/20 text-indigo-300"
+                      : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+                  }`}
+                >
+                  <Terminal className="h-3.5 w-3.5" />
+                  <span>后端沙箱</span>
+                  <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                    OS隔离
+                  </span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setRightTab("plan")}
                   className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                     rightTab === "plan"
@@ -1108,6 +1222,187 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                       </code>
                     </pre>
                   )}
+                </div>
+              )}
+
+              {rightTab === "sandbox" && currentVersion && detail && (
+                <div className="h-full space-y-4 overflow-y-auto p-5">
+                  {/* 顶部实时执行与安全攻防工具栏 */}
+                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                          <Terminal className="h-4 w-4" />
+                          <span>Node 24 OS 进程级权限隔离沙箱（--permission FS Jail）</span>
+                        </div>
+                        <p className="mt-1 text-[11px] text-slate-400">
+                          每次调用派生独立短生命周期 OS 子进程执行生成的 <code className="text-cyan-300">backend.mjs</code>：
+                          只读锁定当前版本工作区 · 禁写宿主机 · 禁派生子进程 · 禁 SSRF 外联 · 彻底剥离宿主机密钥 · 64MB 内存上限 / 3s SIGKILL 超时。
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          aria-label="选择后端沙箱函数动作"
+                          value={sandboxAction}
+                          onChange={(e) =>
+                            setSandboxAction(
+                              e.target.value as "health" | "echo_validate" | "export_summary_csv"
+                            )
+                          }
+                          className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-slate-200"
+                        >
+                          <option value="health">action: health</option>
+                          <option value="echo_validate">action: echo_validate (写持久化)</option>
+                          <option value="export_summary_csv">action: export_summary_csv</option>
+                        </select>
+                        <button
+                          type="button"
+                          disabled={sandboxRunning}
+                          onClick={() => handleRunSandboxAction()}
+                          className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
+                        >
+                          {sandboxRunning ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" />
+                          )}
+                          <span>执行隔离后端函数</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={sandboxRunning}
+                          onClick={handleRunSandboxProbe}
+                          className="flex items-center gap-1.5 rounded-lg border border-indigo-500/50 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-40"
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          <span>5 项安全逃逸攻防自测</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 实时函数执行结果回显 */}
+                  {sandboxRunOutput && (
+                    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-cyan-300">
+                          最近一次隔离进程实跑遥测
+                        </span>
+                        <div className="flex flex-wrap gap-2 font-mono text-[11px]">
+                          <span className="rounded bg-slate-800 px-2 py-0.5 text-emerald-300">
+                            PID: {sandboxRunOutput.telemetry.pid}
+                          </span>
+                          <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-300">
+                            耗时: {sandboxRunOutput.telemetry.durationMs}ms
+                          </span>
+                          <span className="rounded bg-slate-800 px-2 py-0.5 text-indigo-300">
+                            ENV 键数: {sandboxRunOutput.telemetry.envKeysCount}（无宿主密钥）
+                          </span>
+                          <span className="rounded bg-slate-800 px-2 py-0.5 text-amber-300">
+                            内存上限: {sandboxRunOutput.telemetry.memoryLimitMB}MB
+                          </span>
+                        </div>
+                      </div>
+                      <pre className="max-h-56 overflow-auto rounded-lg bg-[#070b14] p-3 font-mono text-[11px] text-slate-200">
+                        {JSON.stringify(
+                          sandboxRunOutput.ok ? sandboxRunOutput.result : { error: sandboxRunOutput.error },
+                          null,
+                          2
+                        )}
+                      </pre>
+                    </div>
+                  )}
+
+                  {/* 安全逃逸拦截与功能探针报告 */}
+                  {(liveSandboxReport || currentVersion.sandboxReport) && (() => {
+                    const rep = (liveSandboxReport || currentVersion.sandboxReport)!;
+                    const blockedCount = rep.securityProbes.filter((p) => p.blocked).length;
+                    return (
+                      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                            后端沙箱实跑与安全逃逸攻防报告（{blockedCount}/{rep.securityProbes.length} 项逃逸已拦截）
+                          </h3>
+                          <span className="font-mono text-[11px] text-slate-400">
+                            实跑 PID: {rep.functionalProbe.pid} · {rep.functionalProbe.durationMs}ms
+                          </span>
+                        </div>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          {rep.securityProbes.map((p) => (
+                            <div
+                              key={p.id}
+                              className="flex items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
+                            >
+                              {p.blocked ? (
+                                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                              ) : (
+                                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                              )}
+                              <div className="min-w-0">
+                                <div className="font-medium text-slate-200">{p.label}</div>
+                                <div className="truncate font-mono text-[11px] text-slate-400" title={p.evidence}>
+                                  {p.evidence}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* 多文件工程目录浏览器 */}
+                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 overflow-hidden">
+                    <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-3 py-2">
+                      <div className="flex items-center gap-1.5 text-xs">
+                        {(["backend.mjs", "manifest.json", "index.html"] as const).map((fname) => (
+                          <button
+                            key={fname}
+                            type="button"
+                            onClick={() => setSelectedFile(fname)}
+                            className={`rounded-md px-2.5 py-1 font-mono text-[11px] transition ${
+                              selectedFile === fname
+                                ? "bg-indigo-500/25 text-indigo-200"
+                                : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                            }`}
+                          >
+                            {fname}
+                          </button>
+                        ))}
+                      </div>
+                      <span className="font-mono text-[10px] text-slate-500">
+                        /sandboxes/{detail.project.slug}/v{currentVersion.versionNum}/
+                      </span>
+                    </div>
+                    <pre className="max-h-72 overflow-auto bg-[#070b14] p-4 font-mono text-[11px] leading-5 text-slate-200">
+                      <code>
+                        {selectedFile === "backend.mjs"
+                          ? liveBackendCode ||
+                            currentVersion.backendCode ||
+                            "// 点击上方「5 项安全逃逸攻防自测」自动加载该版本的隔离后端模块源码"
+                          : selectedFile === "manifest.json"
+                          ? JSON.stringify(
+                              {
+                                slug: detail.project.slug,
+                                version: currentVersion.versionNum,
+                                entrypoint: { frontend: "index.html", backend: "backend.mjs" },
+                                sandbox: {
+                                  isolationMode: "node24-os-process-permission-jail",
+                                  memoryLimitMB: 64,
+                                  timeoutMs: 3000,
+                                  fsWriteBlocked: true,
+                                  childProcessBlocked: true,
+                                  networkBlocked: true,
+                                  hostEnvStripped: true,
+                                },
+                              },
+                              null,
+                              2
+                            )
+                          : currentVersion.htmlCode}
+                      </code>
+                    </pre>
+                  </div>
                 </div>
               )}
 

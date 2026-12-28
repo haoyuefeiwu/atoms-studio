@@ -1,4 +1,4 @@
-// 核心领域类型定义：多智能体编排、版本快照、QA 确定性门禁与 SSE 实时事件
+// 核心领域类型定义：多智能体编排、多文件应用工程、后端 OS 进程隔离沙箱与 SSE 事件
 
 export type AgentRole = "pm" | "architect" | "engineer" | "qa";
 
@@ -25,6 +25,43 @@ export interface QAReport {
   checks: QACheckItem[];
   errors: string[];
   repaired: boolean;
+}
+
+export interface SandboxSecurityProbeItem {
+  id: string;
+  label: string;
+  blocked: boolean;
+  evidence: string;
+}
+
+export interface SandboxExecutionTelemetry {
+  pid: number;
+  exitCode: number | null;
+  durationMs: number;
+  isolationMode: string;
+  memoryLimitMB: number;
+  timeoutMs: number;
+  fsReadJail: string;
+  fsWriteBlocked: boolean;
+  childProcessBlocked: boolean;
+  hostEnvStripped: boolean;
+  envKeysCount: number;
+}
+
+export interface SandboxReport {
+  passed: boolean;
+  isolationMode: string;
+  workspaceFiles: string[];
+  functionalProbe: {
+    passed: boolean;
+    action: string;
+    pid: number;
+    durationMs: number;
+    sampleOutput: unknown;
+    error?: string;
+  };
+  securityProbes: SandboxSecurityProbeItem[];
+  verifiedAt: string;
 }
 
 export interface Project {
@@ -55,7 +92,9 @@ export interface ProjectVersion {
   prd: PRD | null;
   architectureMd: string;
   htmlCode: string;
+  backendCode: string;
   qaReport: QAReport | null;
+  sandboxReport: SandboxReport | null;
   model: string;
   inputTokens: number;
   outputTokens: number;
@@ -101,6 +140,7 @@ export type SSEEvent =
       prd?: PRD;
       architectureMd?: string;
       qaReport?: QAReport;
+      sandboxReport?: SandboxReport;
     }
   | { type: "code_delta"; chunk: string; totalChars: number }
   | {

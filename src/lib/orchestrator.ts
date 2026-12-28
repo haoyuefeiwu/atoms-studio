@@ -1,3 +1,8 @@
+import {
+  buildDefaultBackendModule,
+  materializeSandboxWorkspace,
+  runSandboxVerification,
+} from "./backend-sandbox";
 import { estimateCostMicroUsd, recordDailySpend } from "./costgate";
 import {
   addMessage,
@@ -10,7 +15,15 @@ import {
 } from "./db";
 import { callGeminiText, sanitizeModel, streamGeminiText } from "./gemini";
 import { extractHtmlFromModelOutput, runQAHarness } from "./qa-harness";
-import type { AgentTrace, PRD, Project, ProjectVersion, QAReport, SSEEvent } from "./types";
+import type {
+  AgentTrace,
+  PRD,
+  Project,
+  ProjectVersion,
+  QAReport,
+  SandboxReport,
+  SSEEvent,
+} from "./types";
 
 // 4 智能体协同编排器（还原 MetaGPT / Atoms.dev 核心团队协作链路）：
 // Emma (PM) -> Bob (Architect) -> Alex (Full-Stack Engineer, 流式出码) -> Iris (QA Harness + 自动修复)
@@ -52,6 +65,15 @@ function parsePrdJson(raw: string, fallbackPrompt: string): PRD {
       persistenceKeys: ["app_state"],
     };
   }
+}
+
+function extractJsFromModelOutput(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:mjs|js|javascript)?\s*\n([\s\S]*?)```/i);
+  if (fenced && fenced[1]) {
+    return fenced[1].trim();
+  }
+  return trimmed;
 }
 
 export async function runMultiAgentPipeline(params: {
@@ -282,14 +304,40 @@ ${architectureMd}
     let engOut = engRes.usage.outputTokens;
     let engCost = estimateCostMicroUsd(model, engIn, engOut);
 
+    // 同步由 Alex 生成该应用专属的隔离后端服务模块 backend.mjs（将在 Node 24 OS 权限沙箱子进程中真实执行）
+    let backendCode = buildDefaultBackendModule(prd.appName);
+    try {
+      const beRes = await callGeminiText({
+        apiKey: params.apiKey,
+        model,
+        temperature: 0.2,
+        thinkingLevel: "minimal",
+        systemInstruction: `你是全栈后端工程师 Alex。请为该应用生成一个极简、纯标准 ES Module 的 Node 24 后端处理模块 backend.mjs（将运行在 --permission 隔离沙箱子进程中，无网络、无文件写入、无子进程权限）。
+硬性契约：
+1. 必须且只需导出 \`export async function handle({ action = "health", payload = {}, state = {} })\`；
+2. 必须支持 action: "health" / "summary"（返回应用名、运行时 PID、统计指标与时间戳）、"echo_validate"（校验 payload 并将日志追加至 nextState._sandbox_logs）、"export_summary_csv"（基于 state 生成真实 CSV 文本）；
+3. 严禁 import 任何第三方 npm 包，严禁读写宿主文件或调用网络；代码控制在 70 行以内，直接输出纯 JS 代码。`,
+        input: `应用名：${prd.appName}\n核心功能：${prd.coreFeatures.join("；")}\n持久化键：${prd.persistenceKeys.join(", ")}`,
+      });
+      const extractedBe = extractJsFromModelOutput(beRes.text);
+      if (extractedBe.includes("export async function handle")) {
+        backendCode = extractedBe;
+      }
+      engIn += beRes.usage.inputTokens;
+      engOut += beRes.usage.outputTokens;
+      engCost += estimateCostMicroUsd(model, beRes.usage.inputTokens, beRes.usage.outputTokens);
+    } catch {
+      // 若后端脚本生成偶发异常，安全降级为内置标准隔离后端模块
+    }
+
     // =========================================================================
-    // Stage 4: Iris (QA Harness) — 确定性门禁校验 + 1 轮自动修复
+    // Stage 4: Iris (QA Harness + 真实后端 OS 沙箱执行与安全逃逸攻防自测)
     // =========================================================================
     params.emit({
       type: "agent_start",
       role: "qa",
       name: "Iris · QA 门禁官",
-      label: "执行 HTML 结构、vm.Script 语法与安全沙箱确定性校验...",
+      label: "执行 HTML/JS 静态校验 + 启动 Node 24 隔离后端沙箱实测与 5 项安全逃逸拦截验证...",
     });
 
     const qaStart = Date.now();
@@ -321,13 +369,40 @@ ${architectureMd}
       }
     }
 
+    // 将多文件工程落盘并在真实 Node 24 --permission 隔离沙箱子进程中运行功能 + 5 项安全逃逸探针
+    materializeSandboxWorkspace({
+      slug: project.slug,
+      versionNum,
+      appName: prd.appName,
+      htmlCode,
+      backendCode,
+    });
+    let sandboxReport: SandboxReport = await runSandboxVerification({
+      slug: project.slug,
+      versionNum,
+      appName: prd.appName,
+      htmlCode,
+      backendCode,
+    });
+    if (!sandboxReport.functionalProbe.passed) {
+      // 若 AI 生成的 backend.mjs 执行异常，自动自愈降级为已验证标准隔离后端并重测
+      backendCode = buildDefaultBackendModule(prd.appName);
+      sandboxReport = await runSandboxVerification({
+        slug: project.slug,
+        versionNum,
+        appName: prd.appName,
+        htmlCode,
+        backendCode,
+      });
+    }
+
     totalInputTokens += engIn;
     totalOutputTokens += engOut;
     totalCostMicroUsd += engCost;
 
-    const engSummary = `生成 ${htmlCode.length.toLocaleString()} 字符自包含代码${
-      repaired ? "（已自动通过 1 轮 QA 自愈修复）" : ""
-    }`;
+    const engSummary = `生成多文件工程（index.html ${htmlCode.length.toLocaleString()} 字符 + backend.mjs ${backendCode.length.toLocaleString()} 字符${
+      repaired ? "，已自动自愈修复" : ""
+    }）`;
     savedTraces.push(
       saveAgentTrace({
         projectId: project.id,
@@ -354,9 +429,11 @@ ${architectureMd}
     });
 
     const qaMs = Date.now() - qaStart;
-    const qaSummary = qaReport.passed
-      ? `确定性门禁全绿（${qaReport.score} 分，5/5 项通过${repaired ? "，含自愈修复" : ""}）`
-      : `门禁得分 ${qaReport.score} 分（${qaReport.errors.length} 项待关注）`;
+    const blockedCount = sandboxReport.securityProbes.filter((p) => p.blocked).length;
+    const qaAllGreen = qaReport.passed && sandboxReport.passed;
+    const qaSummary = qaAllGreen
+      ? `前端 QA ${qaReport.score} 分 + 后端 OS 沙箱实跑通过（PID ${sandboxReport.functionalProbe.pid}，${blockedCount}/${sandboxReport.securityProbes.length} 项逃逸拦截）`
+      : `前端 QA ${qaReport.score} 分 / 后端沙箱 ${sandboxReport.passed ? "通过" : "异常"}`;
 
     savedTraces.push(
       saveAgentTrace({
@@ -364,7 +441,7 @@ ${architectureMd}
         versionNum,
         agentRole: "qa",
         agentName: "Iris · QA 门禁官",
-        status: qaReport.passed ? "done" : "error",
+        status: qaAllGreen ? "done" : "error",
         summary: qaSummary,
         durationMs: qaMs,
         inputTokens: 0,
@@ -382,6 +459,7 @@ ${architectureMd}
       outputTokens: 0,
       costMicroUsd: 0,
       qaReport,
+      sandboxReport,
     });
 
     // 记录服务端每日消耗（仅当使用服务端内置 Key 时计入全局熔断）
@@ -401,7 +479,9 @@ ${architectureMd}
       prd,
       architectureMd,
       htmlCode,
+      backendCode,
       qaReport,
+      sandboxReport,
       model,
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
@@ -418,9 +498,11 @@ ${architectureMd}
     addMessage(
       project.id,
       "assistant",
-      `已完成 **v${versionNum}《${prd.appName}》**（耗时 ${(totalDurationMs / 1000).toFixed(
+      `已完成 v${versionNum}《${prd.appName}》（耗时 ${(totalDurationMs / 1000).toFixed(
         1
-      )}s，QA 得分 ${qaReport.score}/100）。你可以直接在右侧预览试玩、切到手机视口、查看源码，或点击右上角「分享链接」独立访问。`,
+      )}s，前端 QA ${qaReport.score}/100，后端隔离沙箱实跑 PID ${
+        sandboxReport.functionalProbe.pid
+      } 且 ${blockedCount}/${sandboxReport.securityProbes.length} 项安全逃逸已拦截）。可直接在右侧预览试玩、切到「后端沙箱」实测隔离进程，或点击右上角「分享链接」跨设备同步访问。`,
       "Atoms Team"
     );
 

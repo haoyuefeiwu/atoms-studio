@@ -75,6 +75,22 @@ export function buildSandboxBridgeScript(appSlug: string): string {
       return true;
     }
   };
+
+  // 隔离后端沙箱调用桥（每个生成应用均可在 Node 24 OS 权限沙箱子进程中运行自己的 backend.mjs）
+  window.AtomsBackend = {
+    async invoke(action, payload) {
+      var res = await fetch("/api/apps/" + encodeURIComponent(SLUG) + "/sandbox/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: action || "health", payload: payload || {} })
+      });
+      var data = await res.json();
+      if (!res.ok) {
+        throw new Error(data && data.error ? data.error : "Sandbox invoke failed");
+      }
+      return data;
+    }
+  };
 })();
 </script>`;
 }
