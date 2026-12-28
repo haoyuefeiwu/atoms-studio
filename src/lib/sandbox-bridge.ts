@@ -1,6 +1,7 @@
-// 沙箱运行桥接器（全链路非同源 opaque-origin + 一次性文档级 rpcToken 绑定）：
-// 无论在工作台预览还是独立分享页 /p/:slug，生成的 HTML 均运行于无 allow-same-origin 的隔离 iframe 内，
-// 仅通过携带随机 rpcToken 且校验 ev.source === window.parent 的受限 postMessage RPC 代理访问当前应用的 KV 与隔离后端。
+// 沙箱运行桥接器（全链路非同源 opaque-origin + 一次性握手建立文档专属 MessageChannel）：
+// 1. 脚本初始化时创建专属 MessageChannel，仅向 window.parent 发送一次携带随机 rpcToken 的握手并转移 port2；
+// 2. 后续全部 RPC 请求与响应只走私有 MessagePort，不再通过 window.postMessage(..., "*") 广播；
+// 3. 若 iframe 导航离开或重载，原文档所属 MessagePort 由浏览器自动断连，彻底杜绝异步响应串发至新文档。
 
 export function buildSandboxBridgeScript(
   appSlug: string,
@@ -19,18 +20,37 @@ export function buildSandboxBridgeScript(
   var pendingRpc = {};
   var rpcSeq = 0;
 
+  var channel = new MessageChannel();
+  var port = channel.port1;
+  port.onmessage = function(ev) {
+    var data = ev.data;
+    if (!data || data.type !== "ATOMS_RPC_RESPONSE" || !data.id) return;
+    var entry = pendingRpc[data.id];
+    if (!entry) return;
+    delete pendingRpc[data.id];
+    if (data.ok) entry.resolve(data.payload);
+    else entry.reject(new Error(data.error || "Sandbox bridge RPC failed"));
+  };
+  port.start();
+
+  try {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({
+        type: "ATOMS_RPC_HANDSHAKE",
+        token: RPC_TOKEN,
+        slug: SLUG,
+        version: VERSION
+      }, "*", [channel.port2]);
+    }
+  } catch (_) {}
+
   function notifyHostError(message, detail) {
     try {
-      if (window.parent && window.parent !== window) {
-        window.parent.postMessage({
-          type: "ATOMS_PREVIEW_ERROR",
-          token: RPC_TOKEN,
-          slug: SLUG,
-          version: VERSION,
-          message: String(message || "Runtime error"),
-          detail: String(detail || "")
-        }, "*");
-      }
+      port.postMessage({
+        type: "ATOMS_PREVIEW_ERROR",
+        message: String(message || "Runtime error"),
+        detail: String(detail || "")
+      });
     } catch (_) {}
   }
 
@@ -41,18 +61,6 @@ export function buildSandboxBridgeScript(
   window.addEventListener("unhandledrejection", function(ev) {
     var reason = ev && ev.reason ? (ev.reason.message || String(ev.reason)) : "Unhandled Promise Rejection";
     notifyHostError(reason, "Promise");
-  });
-
-  // 严格校验回复来自父窗口且携带匹配的文档级 rpcToken
-  window.addEventListener("message", function(ev) {
-    if (ev.source !== window.parent) return;
-    var data = ev.data;
-    if (!data || data.type !== "ATOMS_RPC_RESPONSE" || data.token !== RPC_TOKEN || !data.id) return;
-    var entry = pendingRpc[data.id];
-    if (!entry) return;
-    delete pendingRpc[data.id];
-    if (data.ok) entry.resolve(data.payload);
-    else entry.reject(new Error(data.error || "Sandbox bridge RPC failed"));
   });
 
   function callHostRpc(method, args) {
@@ -66,15 +74,12 @@ export function buildSandboxBridgeScript(
         resolve: function(v) { clearTimeout(timer); resolve(v); },
         reject: function(e) { clearTimeout(timer); reject(e); }
       };
-      window.parent.postMessage({
+      port.postMessage({
         type: "ATOMS_RPC_REQUEST",
-        token: RPC_TOKEN,
         id: id,
-        slug: SLUG,
-        version: VERSION,
         method: method,
         args: args
-      }, "*");
+      });
     });
   }
 

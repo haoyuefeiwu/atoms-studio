@@ -34,7 +34,7 @@ export function sanitizeModel(requested?: string): string {
   return DEFAULT_GEMINI_MODEL;
 }
 
-// 粗略估算 Token（仅在流式事件未携带 usage 元数据时作为兜底）
+// 估算 Token（仅在流式事件未携带 usage 或中途异常中断时兜底计费）
 function approxTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 3.5));
 }
@@ -46,6 +46,7 @@ export async function callGeminiText(params: {
   input: string;
   temperature?: number;
   thinkingLevel?: "minimal" | "low" | "medium" | "high";
+  maxOutputTokens?: number;
 }): Promise<LLMCallResult> {
   const ai = new GoogleGenAI({ apiKey: params.apiKey });
 
@@ -57,6 +58,7 @@ export async function callGeminiText(params: {
     generation_config: {
       temperature: params.temperature ?? 0.4,
       thinking_level: params.thinkingLevel ?? "minimal",
+      ...(params.maxOutputTokens ? { max_output_tokens: params.maxOutputTokens } : {}),
     },
   });
 
@@ -78,7 +80,9 @@ export async function streamGeminiText(params: {
   input: string;
   temperature?: number;
   thinkingLevel?: "minimal" | "low" | "medium" | "high";
+  maxOutputTokens?: number;
   onDelta: (chunk: string, totalChars: number) => void;
+  onPartialUsage?: (usage: LLMUsage) => void;
 }): Promise<LLMCallResult> {
   const ai = new GoogleGenAI({ apiKey: params.apiKey });
 
@@ -91,6 +95,7 @@ export async function streamGeminiText(params: {
     generation_config: {
       temperature: params.temperature ?? 0.35,
       thinking_level: params.thinkingLevel ?? "low",
+      ...(params.maxOutputTokens ? { max_output_tokens: params.maxOutputTokens } : {}),
     },
   });
 
@@ -98,18 +103,26 @@ export async function streamGeminiText(params: {
   let inputTokens = 0;
   let outputTokens = 0;
 
-  for await (const event of stream) {
-    if (event.event_type === "error") {
-      const errObj = (event as { error?: { message?: string } }).error;
-      throw new Error(errObj?.message || "Gemini 流式生成返回错误事件");
+  try {
+    for await (const event of stream) {
+      if (event.event_type === "error") {
+        const errObj = (event as { error?: { message?: string } }).error;
+        throw new Error(errObj?.message || "Gemini 流式生成返回错误事件");
+      }
+      if (event.event_type === "step.delta" && event.delta?.type === "text" && event.delta.text) {
+        fullText += event.delta.text;
+        params.onDelta(event.delta.text, fullText.length);
+      } else if (event.event_type === "interaction.completed" && event.interaction?.usage) {
+        inputTokens = event.interaction.usage.total_input_tokens ?? 0;
+        outputTokens = event.interaction.usage.total_output_tokens ?? 0;
+      }
     }
-    if (event.event_type === "step.delta" && event.delta?.type === "text" && event.delta.text) {
-      fullText += event.delta.text;
-      params.onDelta(event.delta.text, fullText.length);
-    } else if (event.event_type === "interaction.completed" && event.interaction?.usage) {
-      inputTokens = event.interaction.usage.total_input_tokens ?? 0;
-      outputTokens = event.interaction.usage.total_output_tokens ?? 0;
-    }
+  } catch (err) {
+    // 若流式中途失败，仍向编排器回调已发生的输入与部分输出估算用量，避免公共额度漏记
+    const partialIn = inputTokens || approxTokens(params.systemInstruction + params.input);
+    const partialOut = outputTokens || (fullText.length > 0 ? approxTokens(fullText) : 0);
+    params.onPartialUsage?.({ inputTokens: partialIn, outputTokens: partialOut });
+    throw err;
   }
 
   if (inputTokens === 0) {

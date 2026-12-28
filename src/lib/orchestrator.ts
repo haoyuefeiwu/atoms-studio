@@ -3,7 +3,11 @@ import {
   buildDefaultBackendModule,
   runSandboxVerification,
 } from "./backend-sandbox";
-import { type BudgetReservation, estimateCostMicroUsd } from "./costgate";
+import {
+  type BudgetReservation,
+  computeSafeMaxOutputTokens,
+  estimateCostMicroUsd,
+} from "./costgate";
 import {
   addMessage,
   finalizeGenerationLease,
@@ -121,6 +125,23 @@ export async function runMultiAgentPipeline(params: {
     }
   };
 
+  const getCallMaxOutputTokens = (
+    stageLabel: string,
+    inputChars: number,
+    stageHardCap: number
+  ): number | undefined => {
+    assertStillOwnerAndWithinBudget(stageLabel);
+    if (params.isByok || !params.budgetReservation) return stageHardCap;
+    const remaining = params.budgetReservation.maxRunSpendMicroUsd - totalCostMicroUsd;
+    const allowedOut = computeSafeMaxOutputTokens(model, inputChars, remaining, stageHardCap);
+    if (allowedOut < 128) {
+      throw new Error(
+        `剩余独占公共预算不足以完成阶段「${stageLabel}」，请填入自有 Gemini API Key 继续使用`
+      );
+    }
+    return allowedOut;
+  };
+
   try {
     addMessage(project.id, "user", params.userPrompt);
     params.emit({ type: "run_start", projectId: project.id, versionNum, model });
@@ -146,11 +167,7 @@ export async function runMultiAgentPipeline(params: {
 
 请拆解为紧凑可落地的 MVP 规格，输出严格 JSON 对象（不要任何多余文字或解释）：`;
 
-    const pmRes = await callGeminiText({
-      apiKey: params.apiKey,
-      model,
-      temperature: 0.3,
-      systemInstruction: `你是 Atoms Studio 的高级产品经理 Emma。请将用户输入精准拆解为可交互 Web 应用的 MVP PRD。
+    const pmSystem = `你是 Atoms Studio 的高级产品经理 Emma。请将用户输入精准拆解为可交互 Web 应用的 MVP PRD。
 严格返回 JSON，包含以下键：
 {
   "appName": "简短应用名称（中英文皆可，不超过18字）",
@@ -160,7 +177,14 @@ export async function runMultiAgentPipeline(params: {
   "dataEntities": ["核心数据实体名"],
   "uiStyle": "视觉风格与配色方向",
   "persistenceKeys": ["用于 AtomsDB 服务端持久化的键名数组"]
-}`,
+}`;
+    const pmMaxOut = getCallMaxOutputTokens("PM", pmSystem.length + pmPrompt.length, 1500);
+    const pmRes = await callGeminiText({
+      apiKey: params.apiKey,
+      model,
+      temperature: 0.3,
+      maxOutputTokens: pmMaxOut,
+      systemInstruction: pmSystem,
       input: pmPrompt,
     });
 
@@ -210,15 +234,19 @@ export async function runMultiAgentPipeline(params: {
     });
 
     const archStart = Date.now();
+    const archSystem = `你是 Atoms Studio 的系统架构师 Bob。请基于 PRD 输出一份极简、可直接指导全栈工程师编码的技术设计方案（Markdown，控制在 260 字以内），包含：
+1. 页面布局与核心组件模块；
+2. 状态结构与跨设备持久化方案（严格使用 window.AtomsDB.get/set）；
+3. 前端如何调用隔离后端服务 window.AtomsBackend.invoke("summary" / "echo_validate" / "export_summary_csv") 展示服务端实时状态与导出能力。`;
+    const archInput = `PRD：\n${JSON.stringify(prd, null, 2)}\n\n原始用户需求：${params.userPrompt}`;
+    const archMaxOut = getCallMaxOutputTokens("Architect", archSystem.length + archInput.length, 1200);
     const archRes = await callGeminiText({
       apiKey: params.apiKey,
       model,
       temperature: 0.25,
-      systemInstruction: `你是 Atoms Studio 的系统架构师 Bob。请基于 PRD 输出一份极简、可直接指导全栈工程师编码的技术设计方案（Markdown，控制在 260 字以内），包含：
-1. 页面布局与核心组件模块；
-2. 状态结构与跨设备持久化方案（严格使用 window.AtomsDB.get/set）；
-3. 前端如何调用隔离后端服务 window.AtomsBackend.invoke("summary" / "echo_validate" / "export_summary_csv") 展示服务端实时状态与导出能力。`,
-      input: `PRD：\n${JSON.stringify(prd, null, 2)}\n\n原始用户需求：${params.userPrompt}`,
+      maxOutputTokens: archMaxOut,
+      systemInstruction: archSystem,
+      input: archInput,
     });
 
     const architectureMd = archRes.text.trim();
@@ -308,14 +336,26 @@ ${architectureMd}
 
 请直接输出完整、精致、可立即交互试玩的 <!DOCTYPE html> ... </html>：`;
 
+    const engMaxOut = getCallMaxOutputTokens(
+      "Engineer",
+      engineerSystem.length + engineerInput.length,
+      8192
+    );
     const engRes = await streamGeminiText({
       apiKey: params.apiKey,
       model,
       temperature: 0.35,
+      maxOutputTokens: engMaxOut,
       systemInstruction: engineerSystem,
       input: engineerInput,
       onDelta: (chunk, totalChars) => {
         params.emit({ type: "code_delta", chunk, totalChars });
+      },
+      onPartialUsage: (partial) => {
+        const partialCost = estimateCostMicroUsd(model, partial.inputTokens, partial.outputTokens);
+        totalInputTokens += partial.inputTokens;
+        totalOutputTokens += partial.outputTokens;
+        totalCostMicroUsd += partialCost;
       },
     });
 
@@ -331,19 +371,22 @@ ${architectureMd}
 
     // 同步生成该应用专属的隔离后端服务模块 backend.mjs（运行于独立无网 Docker Sidecar + Node 24 权限监牢）
     let backendCode = buildDefaultBackendModule(prd.appName);
-    assertStillOwnerAndWithinBudget("BackendModule");
+    const beSystem = `你是全栈后端工程师 Alex。请为该应用生成一个极简、纯标准 ES Module 的 Node 24 后端处理模块 backend.mjs（将运行在独立无网 Docker Sidecar + Node 24 --permission 隔离沙箱中，无外网、无文件写入、无子进程权限）。
+硬性契约：
+1. 必须且只需导出 \`export async function handle({ action = "health", payload = {}, state = {} })\`；
+2. 必须支持 action: "health" / "summary"（返回应用名、运行时 PID、统计指标与时间戳）、"echo_validate"（校验 payload 并将日志追加至 nextState._sandbox_logs）、"export_summary_csv"（基于 state 生成真实 CSV 文本）；
+3. 严禁 import 任何外部包、网络或危险内置模块，代码控制在 70 行以内，直接输出纯 JS 代码。`;
+    const beInput = `应用名：${prd.appName}\n核心功能：${prd.coreFeatures.join("；")}\n持久化键：${prd.persistenceKeys.join(", ")}`;
+    const beMaxOut = getCallMaxOutputTokens("BackendModule", beSystem.length + beInput.length, 2000);
     try {
       const beRes = await callGeminiText({
         apiKey: params.apiKey,
         model,
         temperature: 0.2,
         thinkingLevel: "minimal",
-        systemInstruction: `你是全栈后端工程师 Alex。请为该应用生成一个极简、纯标准 ES Module 的 Node 24 后端处理模块 backend.mjs（将运行在独立无网 Docker Sidecar + Node 24 --permission 隔离沙箱中，无外网、无文件写入、无子进程权限）。
-硬性契约：
-1. 必须且只需导出 \`export async function handle({ action = "health", payload = {}, state = {} })\`；
-2. 必须支持 action: "health" / "summary"（返回应用名、运行时 PID、统计指标与时间戳）、"echo_validate"（校验 payload 并将日志追加至 nextState._sandbox_logs）、"export_summary_csv"（基于 state 生成真实 CSV 文本）；
-3. 严禁 import 任何外部包、网络或危险内置模块，代码控制在 70 行以内，直接输出纯 JS 代码。`,
-        input: `应用名：${prd.appName}\n核心功能：${prd.coreFeatures.join("；")}\n持久化键：${prd.persistenceKeys.join(", ")}`,
+        maxOutputTokens: beMaxOut,
+        systemInstruction: beSystem,
+        input: beInput,
       });
       const extractedBe = extractJsFromModelOutput(beRes.text);
       if (extractedBe.includes("export async function handle")) {
@@ -375,14 +418,17 @@ ${architectureMd}
     let repaired = false;
 
     if (!qaReport.passed) {
-      assertStillOwnerAndWithinBudget("QARepair");
+      const fixSystem =
+        "你是资深全栈修复专家 Alex。下面是一份未通过 QA 硬门禁的 HTML5 应用，请精准修复列出的所有问题（确保包含完整 HTML5 结构、交互事件、window.AtomsDB.get 与 set 读写、window.AtomsBackend.invoke 且零 JS 语法错误与零安全越权），直接输出完整可运行的 <!DOCTYPE html> ... </html>。";
+      const fixInput = `QA 门禁报错清单：\n- ${qaReport.errors.join("\n- ")}\n\n待修复源码：\n${htmlCode}`;
+      const fixMaxOut = getCallMaxOutputTokens("QARepair", fixSystem.length + fixInput.length, 8192);
       const fixRes = await callGeminiText({
         apiKey: params.apiKey,
         model,
         temperature: 0.2,
-        systemInstruction:
-          "你是资深全栈修复专家 Alex。下面是一份未通过 QA 硬门禁的 HTML5 应用，请精准修复列出的所有问题（确保包含完整 HTML5 结构、交互事件、window.AtomsDB.get 与 set 读写、window.AtomsBackend.invoke 且零 JS 语法错误与零安全越权），直接输出完整可运行的 <!DOCTYPE html> ... </html>。",
-        input: `QA 门禁报错清单：\n- ${qaReport.errors.join("\n- ")}\n\n待修复源码：\n${htmlCode}`,
+        maxOutputTokens: fixMaxOut,
+        systemInstruction: fixSystem,
+        input: fixInput,
       });
 
       const fixedHtml = extractHtmlFromModelOutput(fixRes.text);

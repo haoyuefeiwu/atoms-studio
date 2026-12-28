@@ -1,0 +1,23 @@
+# Atoms Studio 生产反向代理入口配置示例（与 TRUST_PROXY_HEADERS 严格对齐）
+#
+# 模式 A（推荐：Cloudflare 代理 + 源站防火墙仅放行 Cloudflare IP 段）：
+# - 在 .env.production 中设置 TRUST_PROXY_HEADERS=cloudflare
+# - 防火墙（ufw/nftables）仅允许 Cloudflare 官方回源 IP 访问 443 端口，确保 CF-Connecting-IP 不可被公网直连伪造
+#
+# atoms.example.com {
+#   reverse_proxy 127.0.0.1:3090 {
+#     # 仅由源站防火墙限制为 Cloudflare 回源，故保留 Cloudflare 写入的 CF-Connecting-IP
+#     header_up -X-Real-IP
+#   }
+# }
+#
+# 模式 B（直连 Caddy 终止 TLS，不经过 Cloudflare）：
+# - 在 .env.production 中设置 TRUST_PROXY_HEADERS=caddy
+# - Caddy 主动清除客户端伪造的 CF-Connecting-IP，并用真实 TCP 对端 {remote_host} 覆盖 X-Real-IP
+
+atoms.example.com {
+  reverse_proxy 127.0.0.1:3090 {
+    header_up -CF-Connecting-IP
+    header_up X-Real-IP {remote_host}
+  }
+}

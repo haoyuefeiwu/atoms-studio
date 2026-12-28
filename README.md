@@ -28,8 +28,9 @@ flowchart LR
    - **9 项安全逃逸攻防自测（合成状态，零用户数据泄露）**：通过 `POST /api/apps/:slug/sandbox/probe` 实测并验证 `health`/`summary`/`echo_validate` 契约与全部 9 项安全拦截（`fs_etc_passwd`、`fs_host_db`、`child_process`、`net_raw_socket`、`net_ssrf`、`net_websocket`、`builtin_bypass`、`fs_write_blocked`、`env_secrets`）。
 2. **全链路非同源隔离预览与独立分享外壳（`src/lib/sandbox-bridge.ts` + `src/components/AtomsWorkspace.tsx` + `src/app/p/[slug]/route.ts`）**：
    - 无论是工作台预览还是独立分享路由 `/p/:slug`，生成应用 HTML 均运行于**移除 `allow-same-origin` 的 `srcdoc` 隔离 `<iframe>`**（独立 opaque `null` 源），彻底杜绝生成代码在主站同源执行或触碰宿主 DOM/BYOK 密钥；
-   - 通过绑定一次性随机 `rpcToken` 且严格校验 `ev.source` + `slug` + `version` 的受限 `postMessage` RPC 代理 `window.AtomsDB` 与 `window.AtomsBackend`；
-   - 独立分享页与 `/sandbox/run` 均强制校验发布门禁，未通过 QA 或后端沙箱的版本返回 `403` 拒绝公开渲染或执行。
+   - 通过一次性握手建立文档专属 `MessageChannel`（消费随机 `rpcToken`，所有 RPC 与错误上报只走私有 `MessagePort`，iframe 导航或替换文档时自动断连关闭旧通道）；
+   - 独立分享页、`/sandbox/run` 与版本切换均采用统一发布门禁（`src/lib/release-gate.ts`），严格校验最新版 6/6 QA + 9/9 后端安全逃逸 + `health/summary/echo_validate` 业务契约；
+   - 反代来源 IP 信任边界由 `.env.production` 中的 `TRUST_PROXY_HEADERS`（默认 `none`）显式控制，配套反代头清洗模板见 `deploy/Caddyfile.example`。
 3. **双层真实跨设备持久化 + 严格配额与并发控制（`src/lib/db.ts` + `src/lib/costgate.ts`）**：
    - 单个应用强制配额（单 key ≤ 128B、单值 ≤ 64KB、最多 50 keys、总容量 ≤ 512KB、请求体 ≤ 128KB），超限直接返回 `413` 绝不静默截断；
    - 后端沙箱 `nextState` 落盘采用 `kv_rev` 乐观锁事务校验，并发冲突返回 `409`；

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { deleteProject, getProjectDetail, getVersion, updateProjectMeta } from "@/lib/db";
+import { isVersionQaApproved, isVersionSandboxApproved } from "@/lib/release-gate";
 
 export const dynamic = "force-dynamic";
 
@@ -34,15 +35,15 @@ export async function PATCH(
       if (!target) {
         return NextResponse.json({ error: `版本 v${body.activeVersion} 不存在` }, { status: 404 });
       }
-      if (!target.qaReport?.passed) {
+      if (!isVersionQaApproved(target)) {
         return NextResponse.json(
-          { error: `版本 v${body.activeVersion} 未通过 QA 门禁或缺少 QA 报告，禁止设为线上发布版本` },
+          { error: `版本 v${body.activeVersion} 未通过最新版 6 项 QA 门禁，禁止设为线上发布版本` },
           { status: 400 }
         );
       }
-      if (!target.sandboxReport?.passed) {
+      if (!isVersionSandboxApproved(target)) {
         return NextResponse.json(
-          { error: `版本 v${body.activeVersion} 未通过后端沙箱校验或缺少沙箱报告，禁止设为线上发布版本` },
+          { error: `版本 v${body.activeVersion} 未通过最新版 9 项后端沙箱校验，禁止设为线上发布版本` },
           { status: 400 }
         );
       }

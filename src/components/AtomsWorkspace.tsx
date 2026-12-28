@@ -170,6 +170,9 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
   const [streamChars, setStreamChars] = useState(0);
   const [runError, setRunError] = useState<string | null>(null);
   const activeRunIdRef = useRef<number>(0);
+  const sseAbortRef = useRef<AbortController | null>(null);
+  const projectFetchSeqRef = useRef<number>(0);
+  const activeRpcPortRef = useRef<MessagePort | null>(null);
 
   // 右侧工作台状态
   const [rightTab, setRightTab] = useState<RightTab>("preview");
@@ -248,123 +251,153 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
   }, []);
 
-  // 非同源隔离 iframe 双向通信代理：
-  // 1. 严格校验 ev.source === previewIframeRef.current.contentWindow + slug/version 白名单；
-  // 2. 仅转发 AtomsDB (kv_get/kv_set/kv_remove) 与 AtomsBackend (sandbox_run) 四项安全 RPC，彻底杜绝生成代码触碰宿主 DOM 或 BYOK 密钥。
+  // 非同源隔离 iframe 文档专属 MessageChannel 双向通信代理：
+  // 1. 仅接受一次匹配 ev.source + slug + version + rpcToken 的握手并消费 token，建立私有 MessagePort；
+  // 2. 所有 RPC 与错误上报只走私有 MessagePort，切换版本、重载或卸载时立即关闭旧端口，彻底杜绝跨文档响应串发。
   useEffect(() => {
-    const onMessage = async (ev: MessageEvent) => {
+    let handshakeConsumed = false;
+    const expectedToken = previewRpcToken;
+    const slug = detail?.project.slug;
+    const verNum = currentVersion?.versionNum;
+
+    if (activeRpcPortRef.current) {
+      try {
+        activeRpcPortRef.current.close();
+      } catch {
+        // 忽略重复关闭
+      }
+      activeRpcPortRef.current = null;
+    }
+
+    if (!expectedToken || !slug || !verNum) return;
+
+    const onHandshake = (ev: MessageEvent) => {
+      if (handshakeConsumed) return;
       const iframeWin = previewIframeRef.current?.contentWindow;
-      const ctx = activeContextRef.current;
-      if (!iframeWin || ev.source !== iframeWin || !ctx) return;
+      if (!iframeWin || ev.source !== iframeWin) return;
 
       const data = ev.data;
-      if (!data || typeof data !== "object") return;
       if (
-        data.token !== ctx.rpcToken ||
-        data.slug !== ctx.slug ||
-        Number(data.version) !== ctx.versionNum
+        !data ||
+        typeof data !== "object" ||
+        data.type !== "ATOMS_RPC_HANDSHAKE" ||
+        data.token !== expectedToken ||
+        data.slug !== slug ||
+        Number(data.version) !== verNum
       ) {
         return;
       }
 
-      if (data.type === "ATOMS_PREVIEW_ERROR") {
-        setPreviewErrors((prev) => {
-          const next = {
-            message: String(data.message || "Runtime Error"),
-            detail: String(data.detail || ""),
-          };
-          if (prev.some((e) => e.message === next.message)) return prev;
-          return [...prev.slice(-4), next];
-        });
-        return;
-      }
+      const port = ev.ports && ev.ports[0];
+      if (!port) return;
+      handshakeConsumed = true;
+      activeRpcPortRef.current = port;
 
-      if (data.type === "ATOMS_RPC_REQUEST" && typeof data.id === "string") {
-        const expectedToken = ctx.rpcToken;
-        const reply = (ok: boolean, payload?: unknown, error?: string) => {
-          // 异步返回时再次确认当前预览文档未被重载或替换，防止向导航后的文档发送响应
-          if (
-            !activeContextRef.current ||
-            activeContextRef.current.rpcToken !== expectedToken ||
-            previewIframeRef.current?.contentWindow !== iframeWin
-          ) {
-            return;
-          }
-          try {
-            iframeWin.postMessage(
-              { type: "ATOMS_RPC_RESPONSE", token: expectedToken, id: data.id, ok, payload, error },
-              "*"
-            );
-          } catch {
-            // 忽略已卸载 iframe
-          }
-        };
+      port.onmessage = async (pe: MessageEvent) => {
+        if (activeRpcPortRef.current !== port) return;
+        const msg = pe.data;
+        if (!msg || typeof msg !== "object") return;
 
-        try {
-          const slugEncoded = encodeURIComponent(ctx.slug);
-          const args = (data.args && typeof data.args === "object" ? data.args : {}) as Record<
-            string,
-            unknown
-          >;
-
-          if (data.method === "kv_get") {
-            const key = String(args.key || "").trim();
-            const r = await fetch(
-              `/api/apps/${slugEncoded}/kv?key=${encodeURIComponent(key)}`,
-              { cache: "no-store" }
-            );
-            const json = await r.json();
-            if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
-            return reply(true, json);
-          }
-
-          if (data.method === "kv_set") {
-            const r = await fetch(`/api/apps/${slugEncoded}/kv`, {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ key: args.key, value: args.value }),
-            });
-            const json = await r.json();
-            if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
-            return reply(true, json);
-          }
-
-          if (data.method === "kv_remove") {
-            const key = String(args.key || "").trim();
-            const r = await fetch(
-              `/api/apps/${slugEncoded}/kv?key=${encodeURIComponent(key)}`,
-              { method: "DELETE" }
-            );
-            const json = await r.json();
-            if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
-            return reply(true, json);
-          }
-
-          if (data.method === "sandbox_run") {
-            const r = await fetch(`/api/apps/${slugEncoded}/sandbox/run`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                action: typeof args.action === "string" ? args.action : "health",
-                payload: args.payload && typeof args.payload === "object" ? args.payload : {},
-                version: ctx.versionNum,
-              }),
-            });
-            const json = await r.json();
-            if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
-            return reply(true, json);
-          }
-
-          reply(false, undefined, "Unsupported sandbox RPC method");
-        } catch (err) {
-          reply(false, undefined, err instanceof Error ? err.message : "RPC proxy error");
+        if (msg.type === "ATOMS_PREVIEW_ERROR") {
+          setPreviewErrors((prev) => {
+            const next = {
+              message: String(msg.message || "Runtime Error"),
+              detail: String(msg.detail || ""),
+            };
+            if (prev.some((e) => e.message === next.message)) return prev;
+            return [...prev.slice(-4), next];
+          });
+          return;
         }
-      }
+
+        if (msg.type === "ATOMS_RPC_REQUEST" && typeof msg.id === "string") {
+          const reply = (ok: boolean, payload?: unknown, error?: string) => {
+            if (activeRpcPortRef.current !== port) return;
+            try {
+              port.postMessage({ type: "ATOMS_RPC_RESPONSE", id: msg.id, ok, payload, error });
+            } catch {
+              // 忽略已断开端口
+            }
+          };
+
+          try {
+            const slugEncoded = encodeURIComponent(slug);
+            const args = (msg.args && typeof msg.args === "object" ? msg.args : {}) as Record<
+              string,
+              unknown
+            >;
+
+            if (msg.method === "kv_get") {
+              const key = String(args.key || "").trim();
+              const r = await fetch(
+                `/api/apps/${slugEncoded}/kv?key=${encodeURIComponent(key)}`,
+                { cache: "no-store" }
+              );
+              const json = await r.json();
+              if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
+              return reply(true, json);
+            }
+
+            if (msg.method === "kv_set") {
+              const r = await fetch(`/api/apps/${slugEncoded}/kv`, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ key: args.key, value: args.value }),
+              });
+              const json = await r.json();
+              if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
+              return reply(true, json);
+            }
+
+            if (msg.method === "kv_remove") {
+              const key = String(args.key || "").trim();
+              const r = await fetch(
+                `/api/apps/${slugEncoded}/kv?key=${encodeURIComponent(key)}`,
+                { method: "DELETE" }
+              );
+              const json = await r.json();
+              if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
+              return reply(true, json);
+            }
+
+            if (msg.method === "sandbox_run") {
+              const r = await fetch(`/api/apps/${slugEncoded}/sandbox/run`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  action: typeof args.action === "string" ? args.action : "health",
+                  payload: args.payload && typeof args.payload === "object" ? args.payload : {},
+                  version: verNum,
+                }),
+              });
+              const json = await r.json();
+              if (!r.ok) return reply(false, undefined, json.error || `HTTP ${r.status}`);
+              return reply(true, json);
+            }
+
+            reply(false, undefined, "Unsupported sandbox RPC method");
+          } catch (err) {
+            reply(false, undefined, err instanceof Error ? err.message : "RPC proxy error");
+          }
+        }
+      };
+
+      port.start();
     };
 
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, []);
+    window.addEventListener("message", onHandshake);
+    return () => {
+      window.removeEventListener("message", onHandshake);
+      if (activeRpcPortRef.current) {
+        try {
+          activeRpcPortRef.current.close();
+        } catch {
+          // 忽略关闭异常
+        }
+        activeRpcPortRef.current = null;
+      }
+    };
+  }, [previewRpcToken, detail?.project.slug, currentVersion?.versionNum]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -382,11 +415,15 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     async (projectId: string, opts?: { preserveRunError?: boolean; keepActiveStream?: boolean }) => {
       if (!opts?.keepActiveStream) {
         activeRunIdRef.current++;
+        sseAbortRef.current?.abort();
+        sseAbortRef.current = null;
         setIsGenerating(false);
       }
+      const fetchSeq = ++projectFetchSeqRef.current;
       const res = await fetch(`/api/projects/${projectId}`, { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok || projectFetchSeqRef.current !== fetchSeq) return;
       const data = (await res.json()) as ProjectDetail;
+      if (projectFetchSeqRef.current !== fetchSeq) return;
       setDetail(data);
       setSelectedVersionNum(data.project.activeVersion || data.versions[0]?.versionNum || 0);
       setPreviewErrors([]);
@@ -409,10 +446,13 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     return detail.traces.filter((t) => t.versionNum === currentVersion.versionNum);
   }, [detail, currentVersion]);
 
-  // 触发多智能体 SSE 编排流（含 runId 防串台 + 非正常 EOF 明确提示）
+  // 触发多智能体 SSE 编排流（含 AbortController 立即中止 + runId 防串台 + 非正常 EOF 明确提示）
   const runGeneration = useCallback(
     async (projectId: string, promptText: string, baseVersion?: number) => {
       const runId = ++activeRunIdRef.current;
+      sseAbortRef.current?.abort();
+      const abortController = new AbortController();
+      sseAbortRef.current = abortController;
       setIsGenerating(true);
       setRunError(null);
       setStreamingCode("");
@@ -430,6 +470,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
           method: "POST",
           headers,
           body: JSON.stringify({ prompt: promptText, model, baseVersion }),
+          signal: abortController.signal,
         });
 
         if (activeRunIdRef.current !== runId) return;
@@ -539,10 +580,13 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
           await loadProject(projectId, { preserveRunError: true, keepActiveStream: true });
         }
       } catch (err) {
-        if (activeRunIdRef.current === runId) {
+        if (activeRunIdRef.current === runId && !abortController.signal.aborted) {
           setRunError(err instanceof Error ? err.message : "网络连接异常");
         }
       } finally {
+        if (sseAbortRef.current === abortController) {
+          sseAbortRef.current = null;
+        }
         if (activeRunIdRef.current === runId) {
           setIsGenerating(false);
         }
@@ -646,6 +690,9 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     if (res.ok) {
       if (detail?.project.id === projectId) {
         activeRunIdRef.current++;
+        sseAbortRef.current?.abort();
+        sseAbortRef.current = null;
+        projectFetchSeqRef.current++;
         setIsGenerating(false);
         setDetail(null);
       }

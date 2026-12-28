@@ -11,10 +11,12 @@ import {
 } from "../src/lib/backend-sandbox.ts";
 import {
   checkRateLimit,
+  computeSafeMaxOutputTokens,
   estimateCostMicroUsd,
   extractTrustedClientIp,
   reserveServerDailyBudget,
 } from "../src/lib/costgate.ts";
+import { isVersionReleaseApproved } from "../src/lib/release-gate.ts";
 import {
   addMessage,
   AppStorageError,
@@ -117,27 +119,41 @@ test("SQLite 持久化：严格 KV 配额、乐观锁并发防覆盖、租约接
   deleteAppKV(p.id, "budget");
   assert.equal(getAppKVKey(p.id, "budget").found, false);
 
-  // SQLite 预扣式日预算熔断测试
+  // SQLite 预扣式日预算熔断测试：并发 3 笔 $0.08 预扣在 $0.24 限额下各自独立封顶 $0.08，绝不共享剩余空间超支
   const prevLimit = process.env.DAILY_BUDGET_USD;
-  process.env.DAILY_BUDGET_USD = "0.10"; // 100,000 micro-USD
+  process.env.DAILY_BUDGET_USD = "0.24"; // 240,000 micro-USD
   try {
-    const b1 = reserveServerDailyBudget(80_000);
-    assert.equal(b1.allowed, true);
-    if (b1.allowed) {
-      assert.equal(b1.reservation.maxRunSpendMicroUsd, 100_000);
+    const r1 = reserveServerDailyBudget(80_000);
+    const r2 = reserveServerDailyBudget(80_000);
+    const r3 = reserveServerDailyBudget(80_000);
+    const r4 = reserveServerDailyBudget(80_000);
+    assert.equal(r1.allowed, true);
+    assert.equal(r2.allowed, true);
+    assert.equal(r3.allowed, true);
+    assert.equal(r4.allowed, false);
+    if (r1.allowed && r2.allowed && r3.allowed) {
+      assert.equal(r1.reservation.maxRunSpendMicroUsd, 80_000);
+      assert.equal(r2.reservation.maxRunSpendMicroUsd, 80_000);
+      assert.equal(r3.reservation.maxRunSpendMicroUsd, 80_000);
+      assert.equal(
+        r1.reservation.maxRunSpendMicroUsd +
+          r2.reservation.maxRunSpendMicroUsd +
+          r3.reservation.maxRunSpendMicroUsd,
+        240_000
+      );
+      r1.reservation.settle(10_000);
+      r2.reservation.release();
+      r3.reservation.release();
     }
-    const b2 = reserveServerDailyBudget(80_000);
-    assert.equal(b2.allowed, false);
-    if (b1.allowed) {
-      b1.reservation.settle(10_000);
-    }
-    const b3 = reserveServerDailyBudget(80_000);
-    assert.equal(b3.allowed, true);
-    if (b3.allowed) b3.reservation.release();
+    assert.equal(computeSafeMaxOutputTokens("gemini-helium", 4000, 0), 0);
+    assert.ok(computeSafeMaxOutputTokens("gemini-helium", 4000, 80_000, 8192) > 1000);
   } finally {
     if (prevLimit === undefined) delete process.env.DAILY_BUDGET_USD;
     else process.env.DAILY_BUDGET_USD = prevLimit;
   }
+
+  // 统一发布门禁拒绝历史旧版 5 项 QA 或 6 项沙箱报告
+  assert.equal(isVersionReleaseApproved(v1), false);
 
   const detail = getProjectDetail(p.id);
   assert.ok(detail);
@@ -302,7 +318,7 @@ test("QA 确定性门禁：要求 AtomsDB.get + set 完整闭环与 AtomsBackend
   assert.ok(unsafeReport.errors.some((e) => e.includes("Unsafe")));
 });
 
-test("非同源文档级 rpcToken 桥接与可信代理边界 IP 限流", () => {
+test("非同源文档级 MessageChannel 桥接与可信代理边界 IP 限流", () => {
   const bridged = injectSandboxBridge(
     "<!doctype html><html><head></head><body></body></html>",
     "demo-slug",
@@ -311,20 +327,33 @@ test("非同源文档级 rpcToken 桥接与可信代理边界 IP 限流", () => 
   );
   assert.ok(bridged.includes('var RPC_TOKEN = "nonce-token-xyz";'));
   assert.ok(bridged.includes("var VERSION = 3;"));
-  assert.ok(bridged.includes("ev.source !== window.parent"));
+  assert.ok(bridged.includes("new MessageChannel()"));
+  assert.ok(bridged.includes("ATOMS_RPC_HANDSHAKE"));
   assert.ok(bridged.includes("window.AtomsDB"));
   assert.ok(bridged.includes("window.AtomsBackend"));
 
   const spoofedHeaders = new Headers({
     "x-forwarded-for": "1.2.3.4, 198.51.100.7",
+    "x-real-ip": "198.51.100.7",
     "cf-connecting-ip": "203.0.113.9",
   });
-  assert.equal(extractTrustedClientIp(spoofedHeaders), "203.0.113.9");
 
   const prevTrust = process.env.TRUST_PROXY_HEADERS;
-  process.env.TRUST_PROXY_HEADERS = "none";
   try {
+    // 默认 fail-safe 模式不盲信任何客户端可伪造代理头
+    delete process.env.TRUST_PROXY_HEADERS;
     assert.equal(extractTrustedClientIp(spoofedHeaders), "direct-untrusted");
+
+    process.env.TRUST_PROXY_HEADERS = "cloudflare";
+    assert.equal(extractTrustedClientIp(spoofedHeaders), "203.0.113.9");
+    // cloudflare 模式缺失 CF-Connecting-IP 时绝不回退到 X-Real-IP
+    assert.equal(
+      extractTrustedClientIp(new Headers({ "x-real-ip": "198.51.100.7" })),
+      "direct-untrusted"
+    );
+
+    process.env.TRUST_PROXY_HEADERS = "caddy";
+    assert.equal(extractTrustedClientIp(spoofedHeaders), "198.51.100.7");
   } finally {
     if (prevTrust === undefined) delete process.env.TRUST_PROXY_HEADERS;
     else process.env.TRUST_PROXY_HEADERS = prevTrust;

@@ -796,27 +796,54 @@ export async function runSandboxVerification(params: {
       })
     : funcRun;
 
+  const probeNote = `synthetic-probe-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
   const echoRun =
     funcRun.ok && summaryRun.ok
       ? await executeInBackendSandbox({
           ...params,
           action: "echo_validate",
-          payload: { note: "synthetic-probe-check" },
+          payload: { note: probeNote },
           state: syntheticState,
         })
       : summaryRun;
 
-  const functionalContractPassed = Boolean(
+  const healthObj =
+    funcRun.result && typeof funcRun.result === "object" && !Array.isArray(funcRun.result)
+      ? (funcRun.result as Record<string, unknown>)
+      : null;
+  const summaryObj =
+    summaryRun.result && typeof summaryRun.result === "object" && !Array.isArray(summaryRun.result)
+      ? (summaryRun.result as Record<string, unknown>)
+      : null;
+  const echoLogs =
+    echoRun.nextState && Array.isArray(echoRun.nextState._sandbox_logs)
+      ? (echoRun.nextState._sandbox_logs as Array<Record<string, unknown>>)
+      : null;
+
+  const healthContractOk = Boolean(
     funcRun.ok &&
-      funcRun.result &&
-      typeof funcRun.result === "object" &&
-      summaryRun.ok &&
-      summaryRun.result &&
-      typeof summaryRun.result === "object" &&
-      echoRun.ok &&
-      echoRun.nextState &&
-      Array.isArray(echoRun.nextState._sandbox_logs)
+      healthObj &&
+      typeof healthObj.appName === "string" &&
+      healthObj.appName.trim().length > 0 &&
+      typeof healthObj.sandboxPid === "number" &&
+      healthObj.sandboxPid > 0 &&
+      typeof healthObj.serverTimestamp === "string"
   );
+  const summaryContractOk = Boolean(
+    summaryRun.ok &&
+      summaryObj &&
+      Array.isArray(summaryObj.persistedKeys) &&
+      (summaryObj.persistedKeys as unknown[]).includes("sample_items") &&
+      typeof summaryObj.totalRecords === "number" &&
+      summaryObj.totalRecords >= 1
+  );
+  const echoContractOk = Boolean(
+    echoRun.ok &&
+      echoLogs &&
+      echoLogs.some((entry) => entry && typeof entry === "object" && entry.note === probeNote)
+  );
+
+  const functionalContractPassed = healthContractOk && summaryContractOk && echoContractOk;
 
   const release = acquireConcurrencySlot(params.slug);
   let secRun: Awaited<ReturnType<typeof runLocalEphemeral>>;

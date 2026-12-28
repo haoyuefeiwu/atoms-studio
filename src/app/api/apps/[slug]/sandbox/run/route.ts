@@ -12,6 +12,7 @@ import {
   getVersion,
   listAppKVWithRev,
 } from "@/lib/db";
+import { isVersionReleaseApproved } from "@/lib/release-gate";
 
 export const dynamic = "force-dynamic";
 
@@ -118,10 +119,10 @@ export async function POST(
     return NextResponse.json({ error: `版本 v${targetVer} 不存在` }, { status: 404 });
   }
 
-  // 发布门禁强校验：禁止执行未通过 QA 或沙箱校验的版本，防止坏版本篡改项目真实 KV
-  if (!version.qaReport?.passed || !version.sandboxReport?.passed) {
+  // 发布门禁强校验：统一检查 6/6 QA + 9/9 后端沙箱探针与契约，禁止执行未达标或旧版未经复验的版本
+  if (!isVersionReleaseApproved(version)) {
     return NextResponse.json(
-      { ok: false, error: `版本 v${targetVer} 未通过发布门禁校验，禁止执行其后端逻辑` },
+      { ok: false, error: `版本 v${targetVer} 未通过最新版发布门禁校验，禁止执行其后端逻辑` },
       { status: 403 }
     );
   }
