@@ -189,7 +189,7 @@ test("后端隔离沙箱：真实执行并 9/9 拦截逃逸攻击（含 WebSocke
     assert.ok(run.telemetry.envKeysCount <= 5);
     assert.ok(run.nextState && Array.isArray(run.nextState._sandbox_logs));
 
-    // 9 项逃逸探针 + health/summary/echo_validate 业务契约全部通过
+    // 9 项逃逸探针 + health/summary/echo_validate 二次读回业务契约全部通过（contractVersion=2）
     const report = await runSandboxVerification({
       slug: "test-sandbox-app",
       versionNum: 1,
@@ -198,6 +198,7 @@ test("后端隔离沙箱：真实执行并 9/9 拦截逃逸攻击（含 WebSocke
       backendCode,
     });
     assert.equal(report.passed, true);
+    assert.equal(report.contractVersion, 2);
     assert.equal(report.functionalProbe.passed, true);
     assert.equal(report.securityProbes.length, 9);
     for (const probe of report.securityProbes) {

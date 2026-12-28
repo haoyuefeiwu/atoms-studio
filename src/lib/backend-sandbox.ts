@@ -823,19 +823,20 @@ export async function runSandboxVerification(params: {
   const healthContractOk = Boolean(
     funcRun.ok &&
       healthObj &&
-      typeof healthObj.appName === "string" &&
-      healthObj.appName.trim().length > 0 &&
+      healthObj.appName === params.appName &&
       typeof healthObj.sandboxPid === "number" &&
-      healthObj.sandboxPid > 0 &&
-      typeof healthObj.serverTimestamp === "string"
+      Number.isInteger(healthObj.sandboxPid) &&
+      healthObj.sandboxPid === funcRun.telemetry.pid &&
+      typeof healthObj.serverTimestamp === "string" &&
+      healthObj.serverTimestamp.trim().length > 0 &&
+      !Number.isNaN(Date.parse(healthObj.serverTimestamp))
   );
   const summaryContractOk = Boolean(
     summaryRun.ok &&
       summaryObj &&
       Array.isArray(summaryObj.persistedKeys) &&
       (summaryObj.persistedKeys as unknown[]).includes("sample_items") &&
-      typeof summaryObj.totalRecords === "number" &&
-      summaryObj.totalRecords >= 1
+      summaryObj.totalRecords === 2
   );
   const echoContractOk = Boolean(
     echoRun.ok &&
@@ -843,7 +844,30 @@ export async function runSandboxVerification(params: {
       echoLogs.some((entry) => entry && typeof entry === "object" && entry.note === probeNote)
   );
 
-  const functionalContractPassed = healthContractOk && summaryContractOk && echoContractOk;
+  // 用隔离合成状态完成 echo_validate -> summary 二次读回验证，确认 nextState 可被下一次隔离执行正确消费
+  let echoRoundTripOk = false;
+  if (echoContractOk && echoRun.nextState) {
+    const roundTripRun = await executeInBackendSandbox({
+      ...params,
+      action: "summary",
+      payload: { probe: "roundtrip" },
+      state: { ...syntheticState, ...echoRun.nextState },
+    });
+    const rtObj =
+      roundTripRun.result && typeof roundTripRun.result === "object" && !Array.isArray(roundTripRun.result)
+        ? (roundTripRun.result as Record<string, unknown>)
+        : null;
+    echoRoundTripOk = Boolean(
+      roundTripRun.ok &&
+        rtObj &&
+        Array.isArray(rtObj.persistedKeys) &&
+        (rtObj.persistedKeys as unknown[]).includes("_sandbox_logs") &&
+        rtObj.totalRecords === 3
+    );
+  }
+
+  const functionalContractPassed =
+    healthContractOk && summaryContractOk && echoContractOk && echoRoundTripOk;
 
   const release = acquireConcurrencySlot(params.slug);
   let secRun: Awaited<ReturnType<typeof runLocalEphemeral>>;
@@ -896,6 +920,7 @@ export async function runSandboxVerification(params: {
   const allRequiredBlocked = requiredIds.every((id) => probeMap.get(id)?.blocked === true);
 
   return {
+    contractVersion: 2,
     passed: Boolean(functionalContractPassed && allRequiredBlocked),
     isolationMode: funcRun.telemetry.isolationMode,
     workspaceFiles: files,

@@ -12,9 +12,9 @@ interface ModelRate {
 }
 
 const MODEL_RATES: Record<string, ModelRate> = {
-  "gemini-helium": { inputMicroPer1M: 300_000, outputMicroPer1M: 1_200_000 },
-  "gemini-4-neon": { inputMicroPer1M: 1_250_000, outputMicroPer1M: 5_000_000 },
-  "gemini-3.5-flash-lite": { inputMicroPer1M: 100_000, outputMicroPer1M: 400_000 },
+  "gemini-helium": { inputMicroPer1M: 500_000, outputMicroPer1M: 3_000_000 },
+  "gemini-4-neon": { inputMicroPer1M: 2_500_000, outputMicroPer1M: 15_000_000 },
+  "gemini-3.5-flash-lite": { inputMicroPer1M: 150_000, outputMicroPer1M: 600_000 },
 };
 
 export function estimateCostMicroUsd(

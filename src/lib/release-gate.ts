@@ -26,6 +26,7 @@ export const REQUIRED_SANDBOX_PROBE_IDS = [
 ] as const;
 
 export const REQUIRED_SANDBOX_CONTRACT_ACTION = "health+summary+echo_validate";
+export const REQUIRED_SANDBOX_CONTRACT_VERSION = 2;
 
 export function isVersionQaApproved(version: ProjectVersion): boolean {
   const qa = version.qaReport;
@@ -37,6 +38,7 @@ export function isVersionQaApproved(version: ProjectVersion): boolean {
 export function isVersionSandboxApproved(version: ProjectVersion): boolean {
   const sb = version.sandboxReport;
   if (!sb || sb.passed !== true) return false;
+  if (sb.contractVersion !== REQUIRED_SANDBOX_CONTRACT_VERSION) return false;
   if (!sb.functionalProbe?.passed) return false;
   if (sb.functionalProbe.action !== REQUIRED_SANDBOX_CONTRACT_ACTION) return false;
   if (!Array.isArray(sb.securityProbes)) return false;

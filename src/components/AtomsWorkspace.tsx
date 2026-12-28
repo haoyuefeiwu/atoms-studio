@@ -211,9 +211,11 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
     return `${detail.project.id}:${currentVersion.versionNum}`;
   }, [detail, currentVersion]);
 
-  // 构造工作台非同源隔离 srcDoc 与一次性文档级 rpcToken（无 allow-same-origin，防导航后复用通道）
+  // 构造工作台非同源隔离 srcDoc 与一次性文档级 rpcToken（切回预览 tab 时重新签发，防止重建 iframe 后握手被拒）
   const { previewSrcDoc, previewRpcToken } = useMemo(() => {
-    if (!detail || !currentVersion) return { previewSrcDoc: "", previewRpcToken: "" };
+    if (!detail || !currentVersion || rightTab !== "preview") {
+      return { previewSrcDoc: "", previewRpcToken: "" };
+    }
     const token =
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
@@ -227,15 +229,12 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
         token
       ),
     };
-  }, [detail, currentVersion, reloadNonce]);
+  }, [detail, currentVersion, reloadNonce, rightTab]);
 
-  const activeContextRef = useRef<{ slug: string; versionNum: number; rpcToken: string } | null>(null);
+  const currentProjectIdRef = useRef<string | null>(null);
   useEffect(() => {
-    activeContextRef.current =
-      detail && currentVersion && previewRpcToken
-        ? { slug: detail.project.slug, versionNum: currentVersion.versionNum, rpcToken: previewRpcToken }
-        : null;
-  }, [detail, currentVersion, previewRpcToken]);
+    currentProjectIdRef.current = detail?.project.id ?? null;
+  }, [detail?.project.id]);
 
   // 主动清理早期版本可能残留在浏览器 sessionStorage 中的旧 BYOK Key
   useEffect(() => {
@@ -269,7 +268,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
       activeRpcPortRef.current = null;
     }
 
-    if (!expectedToken || !slug || !verNum) return;
+    if (!expectedToken || !slug || !verNum || rightTab !== "preview") return;
 
     const onHandshake = (ev: MessageEvent) => {
       if (handshakeConsumed) return;
@@ -397,7 +396,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
         activeRpcPortRef.current = null;
       }
     };
-  }, [previewRpcToken, detail?.project.slug, currentVersion?.versionNum]);
+  }, [previewRpcToken, detail?.project.slug, currentVersion?.versionNum, rightTab]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -686,14 +685,17 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
 
   const handleDeleteProject = async (projectId: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    // 若正在删除当前活动项目，立即中止其 SSE 流，绝不等到 DELETE 响应回来后误杀用户新切换的项目
+    if (currentProjectIdRef.current === projectId) {
+      activeRunIdRef.current++;
+      sseAbortRef.current?.abort();
+      sseAbortRef.current = null;
+      projectFetchSeqRef.current++;
+      setIsGenerating(false);
+    }
     const res = await fetch(`/api/projects/${projectId}`, { method: "DELETE" });
     if (res.ok) {
-      if (detail?.project.id === projectId) {
-        activeRunIdRef.current++;
-        sseAbortRef.current?.abort();
-        sseAbortRef.current = null;
-        projectFetchSeqRef.current++;
-        setIsGenerating(false);
+      if (currentProjectIdRef.current === projectId) {
         setDetail(null);
       }
       await refreshProjects();
@@ -1473,7 +1475,7 @@ export function AtomsWorkspace({ initialProjects }: { initialProjects: Project[]
                       {/* 关键安全修复：移除 allow-same-origin，预览页运行在完全独立的 opaque null 源，仅通过受限 postMessage RPC 访问自身应用 KV 与后端沙箱 */}
                       <iframe
                         ref={previewIframeRef}
-                        key={`${versionScopeKey}:${reloadNonce}`}
+                        key={`${versionScopeKey}:${reloadNonce}:${previewRpcToken}`}
                         srcDoc={previewSrcDoc}
                         title={detail.project.title}
                         sandbox="allow-scripts allow-forms allow-modals allow-downloads"

@@ -49,6 +49,7 @@ export interface SandboxExecutionTelemetry {
 }
 
 export interface SandboxReport {
+  contractVersion?: number;
   passed: boolean;
   isolationMode: string;
   workspaceFiles: string[];

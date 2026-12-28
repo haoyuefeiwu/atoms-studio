@@ -63,13 +63,19 @@ export async function callGeminiText(params: {
   });
 
   const text = interaction.output_text || "";
+  const usageObj = interaction.usage as
+    | { total_input_tokens?: number; total_output_tokens?: number; total_thought_tokens?: number }
+    | undefined;
   const inputTokens =
-    interaction.usage?.total_input_tokens ?? approxTokens(params.systemInstruction + params.input);
-  const outputTokens = interaction.usage?.total_output_tokens ?? approxTokens(text);
+    usageObj?.total_input_tokens ?? approxTokens(params.systemInstruction + params.input);
+  const billableOutput =
+    usageObj?.total_output_tokens !== undefined
+      ? usageObj.total_output_tokens + (usageObj.total_thought_tokens ?? 0)
+      : approxTokens(text);
 
   return {
     text,
-    usage: { inputTokens, outputTokens },
+    usage: { inputTokens, outputTokens: billableOutput },
   };
 }
 
@@ -113,8 +119,13 @@ export async function streamGeminiText(params: {
         fullText += event.delta.text;
         params.onDelta(event.delta.text, fullText.length);
       } else if (event.event_type === "interaction.completed" && event.interaction?.usage) {
-        inputTokens = event.interaction.usage.total_input_tokens ?? 0;
-        outputTokens = event.interaction.usage.total_output_tokens ?? 0;
+        const usageObj = event.interaction.usage as {
+          total_input_tokens?: number;
+          total_output_tokens?: number;
+          total_thought_tokens?: number;
+        };
+        inputTokens = usageObj.total_input_tokens ?? 0;
+        outputTokens = (usageObj.total_output_tokens ?? 0) + (usageObj.total_thought_tokens ?? 0);
       }
     }
   } catch (err) {
