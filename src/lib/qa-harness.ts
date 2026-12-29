@@ -25,27 +25,35 @@ export function runQAHarness(html: string, repaired = false): QAReport {
   const checks: QACheckItem[] = [];
   const errors: string[] = [];
 
-  // 1. 完整 HTML 文档结构检查
+  // 1. 完整 HTML 文档结构检查（同时校验 <script> 成对闭合，防止流式截断）
+  const openScriptCount = (html.match(/<script\b/gi) || []).length;
+  const closeScriptCount = (html.match(/<\/script>/gi) || []).length;
   const hasDocStructure =
-    /<html[\s>]/i.test(html) && /<body[\s>]/i.test(html) && /<\/html>\s*$/i.test(html);
+    /<html[\s>]/i.test(html) &&
+    /<body[\s>]/i.test(html) &&
+    /<\/html>\s*$/i.test(html) &&
+    openScriptCount > 0 &&
+    openScriptCount === closeScriptCount;
   checks.push({
     id: "html_structure",
     label: "完整 HTML5 文档结构",
     passed: hasDocStructure,
     detail: hasDocStructure
-      ? "检测到完整的 <html>/<body> 闭合结构"
-      : "缺少 <html>、<body> 或结束标签 </html>（可能存在截断）",
+      ? "检测到完整的 <html>/<body>/<script> 闭合结构"
+      : "缺少 <html>、<body>、</script> 或结束标签 </html>（可能存在输出截断）",
   });
   if (!hasDocStructure) {
-    errors.push("HTML document is incomplete or missing closing </html> tag.");
+    errors.push("HTML document is incomplete, has unclosed <script>, or is missing closing </html> tag.");
   }
 
-  // 2. 真实交互元素检查（按钮 / 输入框 / 画布 / 表单事件）
+  // 2. 真实交互元素检查（按钮 / 输入框 / 画布 / 表单事件，兼容原生事件与 Vue 3 响应式指令）
   const interactiveMatches =
     html.match(/<(button|input|select|textarea|form|canvas)\b/gi) || [];
   const hasInteractiveLogic =
     interactiveMatches.length >= 2 &&
-    /(addEventListener|onclick=|onsubmit=|onchange=|oninput=)/i.test(html);
+    /(addEventListener|onclick=|onsubmit=|onchange=|oninput=|@click|@submit|@change|@input|@keydown|@keyup|v-on:|v-model)/i.test(
+      html
+    );
   checks.push({
     id: "interactive_controls",
     label: "真实交互组件与事件绑定",

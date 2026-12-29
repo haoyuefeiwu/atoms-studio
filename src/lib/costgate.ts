@@ -4,7 +4,7 @@ import { reserveDailyBudgetInDb, settleDailyBudgetInDb } from "./db.ts";
 // 约定：1 USD = 1,000,000 micro-USD，并发任务之间严格独立核算预扣额度，绝不共享未预留剩余额度导致并发超支。
 
 export const MICRO_USD_PER_USD = 1_000_000;
-export const DEFAULT_RUN_RESERVATION_MICRO_USD = 80_000; // 单次生成默认独占预扣 $0.08，并发任务互不透支
+export const DEFAULT_RUN_RESERVATION_MICRO_USD = 250_000; // 单次生成默认独占预扣 $0.25（足够完整 4 智能体 + 自愈修复不断流），实际结算按真实 Token 多退少补
 
 interface ModelRate {
   inputMicroPer1M: number;
@@ -33,7 +33,7 @@ export function computeSafeMaxOutputTokens(
   model: string,
   inputChars: number,
   remainingMicroUsd: number,
-  hardCap = 8192
+  hardCap = 32768
 ): number {
   const rate = MODEL_RATES[model] || MODEL_RATES["gemini-helium"];
   const estInputTokens = Math.max(1, Math.ceil(inputChars / 3.5));

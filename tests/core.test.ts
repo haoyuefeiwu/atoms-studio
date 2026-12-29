@@ -36,7 +36,7 @@ import {
   updateProjectMeta,
 } from "../src/lib/db.ts";
 import { extractHtmlFromModelOutput, runQAHarness } from "../src/lib/qa-harness.ts";
-import { injectSandboxBridge } from "../src/lib/sandbox-bridge.ts";
+import { htmlNeedsVue3, injectSandboxBridge } from "../src/lib/sandbox-bridge.ts";
 
 test("SQLite 持久化：严格 KV 配额、乐观锁并发防覆盖、租约接管不复用版本号与类型往返一致", () => {
   resetDbForTests(":memory:");
@@ -146,7 +146,7 @@ test("SQLite 持久化：严格 KV 配额、乐观锁并发防覆盖、租约接
       r3.reservation.release();
     }
     assert.equal(computeSafeMaxOutputTokens("gemini-helium", 4000, 0), 0);
-    assert.ok(computeSafeMaxOutputTokens("gemini-helium", 4000, 80_000, 8192) > 1000);
+    assert.ok(computeSafeMaxOutputTokens("gemini-helium", 4000, 250_000, 24576) >= 24576);
   } finally {
     if (prevLimit === undefined) delete process.env.DAILY_BUDGET_USD;
     else process.env.DAILY_BUDGET_USD = prevLimit;
@@ -317,6 +317,20 @@ test("QA 确定性门禁：要求 AtomsDB.get + set 完整闭环与 AtomsBackend
   const unsafeReport = runQAHarness(unsafeHtml);
   assert.equal(unsafeReport.passed, false);
   assert.ok(unsafeReport.errors.some((e) => e.includes("Unsafe")));
+
+  // 截断脚本（缺少 </script> 和 </html>）必须被硬门禁拦截
+  const truncatedHtml = `<!DOCTYPE html><html><body><button onclick="x()">Go</button><input /><script>function move(dir){ if (state.`;
+  assert.equal(runQAHarness(truncatedHtml).passed, false);
+
+  // 原生 Vue 3 指令（@click / v-model）应用必须通过 QA 门禁，且桥接器自动剥离外部 CDN 并注入本地 Vue 3 运行时
+  const vueHtml = `<!DOCTYPE html><html><head><script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script></head><body><div id="app"><input v-model="text" /><button @click="add">新增</button></div><script>const { createApp, ref, onMounted } = window.Vue; createApp({ setup(){ const text = ref(''); const add = async () => { await window.AtomsDB.set('todos', [text.value]); }; onMounted(async () => { await window.AtomsDB.get('todos', []); await window.AtomsBackend.invoke('summary'); }); return { text, add }; } }).mount('#app');</script></body></html>`;
+  const vueReport = runQAHarness(vueHtml);
+  assert.equal(vueReport.passed, true);
+  assert.equal(vueReport.score, 100);
+  assert.equal(htmlNeedsVue3(vueHtml), true);
+  const vueBridged = injectSandboxBridge(vueHtml, "vue-demo", 1, "vue-token");
+  assert.equal(vueBridged.includes("unpkg.com/vue"), false);
+  assert.ok(vueBridged.includes("createApp"));
 });
 
 test("非同源文档级 MessageChannel 桥接与可信代理边界 IP 限流", () => {

@@ -100,7 +100,7 @@ export async function streamGeminiText(params: {
     store: false,
     generation_config: {
       temperature: params.temperature ?? 0.35,
-      thinking_level: params.thinkingLevel ?? "low",
+      thinking_level: params.thinkingLevel ?? "minimal",
       ...(params.maxOutputTokens ? { max_output_tokens: params.maxOutputTokens } : {}),
     },
   });

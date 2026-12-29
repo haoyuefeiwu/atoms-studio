@@ -178,7 +178,7 @@ export async function runMultiAgentPipeline(params: {
   "uiStyle": "视觉风格与配色方向",
   "persistenceKeys": ["用于 AtomsDB 服务端持久化的键名数组"]
 }`;
-    const pmMaxOut = getCallMaxOutputTokens("PM", pmSystem.length + pmPrompt.length, 1500);
+    const pmMaxOut = getCallMaxOutputTokens("PM", pmSystem.length + pmPrompt.length, 2048);
     const pmRes = await callGeminiText({
       apiKey: params.apiKey,
       model,
@@ -239,7 +239,7 @@ export async function runMultiAgentPipeline(params: {
 2. 状态结构与跨设备持久化方案（严格使用 window.AtomsDB.get/set）；
 3. 前端如何调用隔离后端服务 window.AtomsBackend.invoke("summary" / "echo_validate" / "export_summary_csv") 展示服务端实时状态与导出能力。`;
     const archInput = `PRD：\n${JSON.stringify(prd, null, 2)}\n\n原始用户需求：${params.userPrompt}`;
-    const archMaxOut = getCallMaxOutputTokens("Architect", archSystem.length + archInput.length, 1200);
+    const archMaxOut = getCallMaxOutputTokens("Architect", archSystem.length + archInput.length, 2048);
     const archRes = await callGeminiText({
       apiKey: params.apiKey,
       model,
@@ -303,13 +303,20 @@ export async function runMultiAgentPipeline(params: {
 你的任务是生成一个**单文件前端（零外部 CDN 依赖、开箱即用、一线商业审美）**并真实对接平台注入的隔离后端服务与服务端持久化 API。
 
 严格工程铁律：
-1. 直接输出完整的 <!DOCTYPE html> ... </html> 文档（不要任何解释性前后缀文字）。
-2. 所有样式写在 <style> 内，**禁止依赖外部 CDN CSS/JS**，确保中国大陆无梯子环境 100% 秒开零白屏。
-3. 所有交互逻辑写在 <script> 内，使用标准 ES6+ 原生 JS，按钮/表单/筛选/增删改查/图表/Canvas 100% 真实可用。
-4. **必须接入跨设备持久化 window.AtomsDB**：初始化时使用 \`await window.AtomsDB.get(key, defaultData)\`，每次数据变更时调用 \`await window.AtomsDB.set(key, state)\`（用 try/catch 给用户 Toast 提示错误），首次打开预置 4–6 条逼真示范数据。
-5. **必须真实联动隔离后端沙箱 window.AtomsBackend**：在页面顶栏或工具区放置一个轻量状态徽章或「沙箱校验/汇总」按钮，页面启动或点击时调用 \`await window.AtomsBackend.invoke("summary", { source: "ui" })\` 展示隔离后端返回的 PID / 记录汇总，证明前后端真实闭环。
-6. 语言与用户需求保持一致，兼顾桌面与手机视口；严禁访问 window.top.location / parent.location / document.cookie。
-7. 保持代码精炼高内聚（控制在 350–560 行），保证高速流式输出与极速渲染。`;
+1. 直接输出完整的 <!DOCTYPE html> ... </html> 文档（不要任何解释性前后缀文字），**务必完整输出到 </script></body></html> 闭合，严禁截断**。
+2. 所有样式写在 <style> 内且保持紧凑精炼（建议 60–110 行 CSS，绝不堆砌冗长动画或冗余样式），**严禁引入任何外部 CDN CSS/JS（不要 unpkg/jsdelivr/cdn）**，确保中国大陆无梯子环境 100% 秒开零白屏。
+3. **内置 Vue 3 原生支持**：
+   - 若用户需求提到 **Vue 3 / Vue**，平台已在运行时自动预注入全局 \`window.Vue\`（提供 \`createApp, ref, reactive, computed, watch, onMounted, onUnmounted, nextTick\`）。
+   - 请直接用普通 \`<script>\`（不要 \`type="module"\`，不要 \`import\` 语句）编写：\`const { createApp, ref, reactive, computed, onMounted, onUnmounted } = window.Vue;\`，并使用 \`createApp({ setup() { ... } }).mount('#app')\`，在 \`#app\` 上加 \`v-cloak\` 并在 CSS 中写 \`[v-cloak]{display:none}\`。
+   - 若用户未指定 Vue，则使用标准 ES6+ 原生 JS，所有按钮/表单/筛选/增删改查/Canvas 100% 真实可用。
+4. **必须接入跨设备持久化 window.AtomsDB**：
+   - 初始化时调用 \`await window.AtomsDB.get(key, defaultData)\`；每次数据变更时**先立即更新界面响应式状态，再异步 \`await window.AtomsDB.set(key, plainData)\`**（用 try/catch 避免存储异常阻断 UI 操作）。
+   - 增量迭代升级时，**必须 100% 沿用上一版本相同的 \`AtomsDB\` key 名与数据结构**，保留已有记录与所有原有操作（如新增、勾选、删除），绝不破坏原有表单提交与按钮绑定。
+5. **交互与小游戏特别铁律**：
+   - 棋盘/数字合并类游戏在页面初始化时必须立即生成初始方块（如 4×4 初始 2 个数字）并清晰渲染；监听 \`window.addEventListener("keydown", ...)\` 时对方向键调用 \`e.preventDefault()\`；点击「重新开始」必须同步重置棋盘、分数与状态并立即生成新初始方块（棋盘绝不可为空）。
+   - 任务清单/表单类应用点击「新增」按钮或按回车提交后，必须立即把新条目加入列表、清空输入框并持久化。
+6. **必须真实联动隔离后端沙箱 window.AtomsBackend**：在页面顶栏或工具区放置一个轻量状态徽章或「沙箱汇总」按钮，启动或点击时调用 \`await window.AtomsBackend.invoke("summary", { source: "ui" })\` 展示隔离后端 PID 与汇总信息。
+7. 语言与用户需求保持一致，兼顾桌面与手机视口；严禁访问 window.top.location / parent.location / document.cookie；总体代码控制在 240–420 行，结构紧凑清晰。`;
 
     const engineerInput = isIteration
       ? `用户新增迭代要求：${params.userPrompt}
@@ -325,7 +332,7 @@ ${architectureMd}
 ${previousVersion!.htmlCode}
 \`\`\`
 
-请在完整保留原有可用能力、window.AtomsDB 持久化与 window.AtomsBackend 隔离后端联动的基础上，实现用户的最新修改要求，直接输出更新后的完整 <!DOCTYPE html> ... </html>：`
+请在完整保留原有可用能力（尤其是原有交互操作、按钮/表单提交、相同的 window.AtomsDB key 与数据格式）以及 window.AtomsBackend 隔离后端联动的基础上，实现用户的最新修改要求，直接输出完整闭合的 <!DOCTYPE html> ... </html>：`
       : `用户需求：${params.userPrompt}
 
 PRD 规格：
@@ -334,17 +341,18 @@ ${JSON.stringify(prd, null, 2)}
 架构设计：
 ${architectureMd}
 
-请直接输出完整、精致、可立即交互试玩的 <!DOCTYPE html> ... </html>：`;
+请直接输出完整、精致、可立即交互试玩的 <!DOCTYPE html> ... </html>（确保逻辑完整无截断）：`;
 
     const engMaxOut = getCallMaxOutputTokens(
       "Engineer",
       engineerSystem.length + engineerInput.length,
-      8192
+      24576
     );
     const engRes = await streamGeminiText({
       apiKey: params.apiKey,
       model,
-      temperature: 0.35,
+      temperature: 0.3,
+      thinkingLevel: "minimal",
       maxOutputTokens: engMaxOut,
       systemInstruction: engineerSystem,
       input: engineerInput,
@@ -377,7 +385,7 @@ ${architectureMd}
 2. 必须支持 action: "health" / "summary"（返回应用名、运行时 PID、统计指标与时间戳）、"echo_validate"（校验 payload 并将日志追加至 nextState._sandbox_logs）、"export_summary_csv"（基于 state 生成真实 CSV 文本）；
 3. 严禁 import 任何外部包、网络或危险内置模块，代码控制在 70 行以内，直接输出纯 JS 代码。`;
     const beInput = `应用名：${prd.appName}\n核心功能：${prd.coreFeatures.join("；")}\n持久化键：${prd.persistenceKeys.join(", ")}`;
-    const beMaxOut = getCallMaxOutputTokens("BackendModule", beSystem.length + beInput.length, 2000);
+    const beMaxOut = getCallMaxOutputTokens("BackendModule", beSystem.length + beInput.length, 3072);
     try {
       const beRes = await callGeminiText({
         apiKey: params.apiKey,
@@ -419,13 +427,14 @@ ${architectureMd}
 
     if (!qaReport.passed) {
       const fixSystem =
-        "你是资深全栈修复专家 Alex。下面是一份未通过 QA 硬门禁的 HTML5 应用，请精准修复列出的所有问题（确保包含完整 HTML5 结构、交互事件、window.AtomsDB.get 与 set 读写、window.AtomsBackend.invoke 且零 JS 语法错误与零安全越权），直接输出完整可运行的 <!DOCTYPE html> ... </html>。";
-      const fixInput = `QA 门禁报错清单：\n- ${qaReport.errors.join("\n- ")}\n\n待修复源码：\n${htmlCode}`;
-      const fixMaxOut = getCallMaxOutputTokens("QARepair", fixSystem.length + fixInput.length, 8192);
+        "你是资深全栈修复专家 Alex。下面是一份未通过 QA 硬门禁（可能存在截断、语法错误或缺少核心接线）的 HTML5 应用，请根据原始需求与报错清单重写或修复为一份精炼完整（CSS 简洁、JS 逻辑 100% 完整闭合）的 <!DOCTYPE html> ... </html>。要求：若需求提到 Vue 3 则直接使用平台预注入的 window.Vue（严禁外部 CDN 与 type='module'）；必须包含完整交互逻辑、window.AtomsDB.get 与 set 读写、window.AtomsBackend.invoke，零 JS 语法错误与零安全越权。直接输出完整 HTML 文档。";
+      const fixInput = `原始用户需求：${params.userPrompt}\n\nPRD：\n${JSON.stringify(prd, null, 2)}\n\nQA 门禁报错清单：\n- ${qaReport.errors.join("\n- ")}\n\n待修复源码：\n${htmlCode}`;
+      const fixMaxOut = getCallMaxOutputTokens("QARepair", fixSystem.length + fixInput.length, 24576);
       const fixRes = await callGeminiText({
         apiKey: params.apiKey,
         model,
         temperature: 0.2,
+        thinkingLevel: "minimal",
         maxOutputTokens: fixMaxOut,
         systemInstruction: fixSystem,
         input: fixInput,

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { NextRequest } from "next/server";
 import { getProjectBySlug, getVersion } from "@/lib/db";
 import { isVersionReleaseApproved } from "@/lib/release-gate";
-import { injectSandboxBridge } from "@/lib/sandbox-bridge";
+import { htmlNeedsVue3, injectSandboxBridge } from "@/lib/sandbox-bridge";
 
 export const dynamic = "force-dynamic";
 
@@ -160,6 +160,10 @@ export async function GET(
 </body>
 </html>`;
 
+  const scriptSrcDirective = htmlNeedsVue3(version.htmlCode)
+    ? "script-src 'unsafe-inline' 'unsafe-eval'"
+    : "script-src 'unsafe-inline'";
+
   return new Response(shellHtml, {
     status: 200,
     headers: {
@@ -168,8 +172,7 @@ export async function GET(
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy":
-        "default-src 'self' data: blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+      "Content-Security-Policy": `default-src 'self' data: blob:; ${scriptSrcDirective}; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'`,
     },
   });
 }

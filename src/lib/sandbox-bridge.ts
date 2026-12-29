@@ -1,7 +1,16 @@
-// 沙箱运行桥接器（全链路非同源 opaque-origin + 一次性握手建立文档专属 MessageChannel）：
+import { VUE3_GLOBAL_PROD_SCRIPT } from "./vue3-runtime.ts";
+
+// 沙箱运行桥接器（全链路非同源 opaque-origin + 一次性握手建立文档专属 MessageChannel + 按需零 CDN 内置 Vue 3 运行时）：
 // 1. 脚本初始化时创建专属 MessageChannel，仅向 window.parent 发送一次携带随机 rpcToken 的握手并转移 port2；
 // 2. 后续全部 RPC 请求与响应只走私有 MessagePort，不再通过 window.postMessage(..., "*") 广播；
-// 3. 若 iframe 导航离开或重载，原文档所属 MessagePort 由浏览器自动断连，彻底杜绝异步响应串发至新文档。
+// 3. 若 iframe 导航离开或重载，原文档所属 MessagePort 由浏览器自动断连，彻底杜绝异步响应串发至新文档；
+// 4. 若应用使用 Vue 3（window.Vue / Vue.createApp），自动移除外部 CDN 标签并本地内联注入 Vue 3 生产运行时，零外网依赖。
+
+export function htmlNeedsVue3(html: string): boolean {
+  return /\bwindow\.Vue\b|\bVue\s*\.\s*createApp\b|\bcreateApp\s*\(|vue\.global|unpkg\.com\/vue|cdn\.jsdelivr\.net\/npm\/vue/i.test(
+    html
+  );
+}
 
 export function buildSandboxBridgeScript(
   appSlug: string,
@@ -135,9 +144,17 @@ export function injectSandboxBridge(
   versionNum = 1,
   rpcToken = "atoms-rpc-default"
 ): string {
+  const needsVue = htmlNeedsVue3(html);
+  const cleanedHtml = needsVue
+    ? html.replace(/<script\b[^>]*\bsrc=["'][^"']*vue[^"']*["'][^>]*>\s*<\/script>/gi, "")
+    : html;
   const bridge = buildSandboxBridgeScript(appSlug, versionNum, rpcToken);
-  if (/<head[\s>]/i.test(html)) {
-    return html.replace(/<head([^>]*)>/i, `<head$1>\n${bridge}`);
+  const injected = needsVue
+    ? `${bridge}\n<script>${VUE3_GLOBAL_PROD_SCRIPT}</script>`
+    : bridge;
+
+  if (/<head[\s>]/i.test(cleanedHtml)) {
+    return cleanedHtml.replace(/<head([^>]*)>/i, `<head$1>\n${injected}`);
   }
-  return `${bridge}\n${html}`;
+  return `${injected}\n${cleanedHtml}`;
 }
